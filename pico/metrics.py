@@ -11,6 +11,62 @@ from .runtime import Pico, SessionStore
 from .workspace import WorkspaceContext
 
 METRICS_SCHEMA_VERSION = 2
+TOOL_QUALITY_METRICS_SCHEMA_VERSION = 1
+TOOL_QUALITY_METRICS_SCHEMA = {
+    "schema_version": int,
+    "tool_call_count": int,
+    "tool_ok_count": int,
+    "tool_error_count": int,
+    "tool_rejected_count": int,
+    "tool_partial_success_count": int,
+    "tool_error_rate": float,
+    "tool_rejected_rate": float,
+    "tool_partial_success_rate": float,
+    "tool_non_ok_rate": float,
+    "tool_error_code_counts": dict,
+    "tool_error_code_rates": dict,
+    "human_intervention_count": int,
+    "human_intervention_rate": float,
+}
+TOOL_QUALITY_STANDARD_STATUSES = ("ok", "error", "rejected", "partial_success")
+HUMAN_INTERVENTION_SECURITY_EVENTS = ("approval_denied", "read_only_block")
+HUMAN_INTERVENTION_ERROR_CODES = ("approval_denied",)
+HUMAN_INTERVENTION_METRICS_SCHEMA_VERSION = 1
+HUMAN_INTERVENTION_METRICS_SCHEMA = {
+    "schema_version": int,
+    "intervention_count": int,
+    "intervention_rate": float,
+    "approval_denied_count": int,
+    "approval_denied_rate": float,
+    "read_only_block_count": int,
+    "read_only_block_rate": float,
+    "intervention_by_tool": dict,
+    "intervention_by_event": dict,
+    "intervention_by_error_code": dict,
+}
+MODEL_ROI_METRICS_SCHEMA_VERSION = 1
+MODEL_ROI_METRICS_SCHEMA = {
+    "schema_version": int,
+    "model_call_count": int,
+    "input_tokens": int,
+    "output_tokens": int,
+    "total_tokens": int,
+    "cached_tokens": int,
+    "cache_hit_count": int,
+    "cache_hit_rate": float,
+    "cached_token_ratio": float,
+    "estimated_cost_usd": float,
+    "avg_estimated_cost_usd": float,
+    "avg_model_duration_ms": float,
+}
+MODEL_PRICE_TABLE_USD_PER_1M = {
+    "gpt-5.4-mini": {
+        "input": 0.15,
+        "output": 0.9,
+        "cache_write": 0.0,
+        "cache_read": 0.015,
+    },
+}
 DEFAULT_HARNESS_REGRESSION_V2_PATH = Path("artifacts/harness-regression-v2.json")
 DEFAULT_CONTEXT_ABLATION_V2_PATH = Path("artifacts/context-ablation-v2.json")
 DEFAULT_MEMORY_ABLATION_V2_PATH = Path("artifacts/memory-ablation-v2.json")
@@ -29,6 +85,227 @@ def _safe_ratio(numerator, denominator):
     if not denominator:
         return 0.0
     return numerator / denominator
+
+
+def _int_counts(value):
+    return {str(key): int(count) for key, count in dict(value or {}).items()}
+
+
+def _safe_int(value):
+    if value in (None, ""):
+        return 0
+    return int(value)
+
+
+def derive_tool_quality_metrics(tool_status_counts, tool_error_code_counts, security_event_counts):
+    tool_status_counts = _int_counts(tool_status_counts)
+    tool_error_code_counts = _int_counts(tool_error_code_counts)
+    security_event_counts = _int_counts(security_event_counts)
+
+    tool_call_count = sum(tool_status_counts.values())
+    tool_ok_count = tool_status_counts.get("ok", 0)
+    tool_error_count = tool_status_counts.get("error", 0)
+    tool_rejected_count = tool_status_counts.get("rejected", 0)
+    tool_partial_success_count = tool_status_counts.get("partial_success", 0)
+    human_intervention_count = sum(
+        security_event_counts.get(event, 0)
+        for event in HUMAN_INTERVENTION_SECURITY_EVENTS
+    )
+    metrics = {
+        "schema_version": TOOL_QUALITY_METRICS_SCHEMA_VERSION,
+        "tool_call_count": tool_call_count,
+        "tool_ok_count": tool_ok_count,
+        "tool_error_count": tool_error_count,
+        "tool_rejected_count": tool_rejected_count,
+        "tool_partial_success_count": tool_partial_success_count,
+        "tool_error_rate": float(_safe_ratio(tool_error_count, tool_call_count)),
+        "tool_rejected_rate": float(_safe_ratio(tool_rejected_count, tool_call_count)),
+        "tool_partial_success_rate": float(_safe_ratio(tool_partial_success_count, tool_call_count)),
+        "tool_non_ok_rate": float(
+            _safe_ratio(tool_error_count + tool_rejected_count + tool_partial_success_count, tool_call_count)
+        ),
+        "tool_error_code_counts": tool_error_code_counts,
+        "tool_error_code_rates": {
+            code: float(_safe_ratio(count, tool_call_count))
+            for code, count in sorted(tool_error_code_counts.items())
+        },
+        "human_intervention_count": human_intervention_count,
+        "human_intervention_rate": float(_safe_ratio(human_intervention_count, tool_call_count)),
+    }
+    return validate_tool_quality_metrics_schema(metrics)
+
+
+def validate_tool_quality_metrics_schema(metrics):
+    if not isinstance(metrics, dict):
+        raise ValueError("tool_quality metrics must be a dict")
+    for field, expected_type in TOOL_QUALITY_METRICS_SCHEMA.items():
+        if field not in metrics:
+            raise ValueError(f"missing tool_quality field: {field}")
+        value = metrics[field]
+        if expected_type is float:
+            if not isinstance(value, float):
+                raise ValueError(f"tool_quality field {field} must be float")
+            continue
+        if not isinstance(value, expected_type):
+            raise ValueError(f"tool_quality field {field} must be {expected_type.__name__}")
+    if metrics["schema_version"] != TOOL_QUALITY_METRICS_SCHEMA_VERSION:
+        raise ValueError("tool_quality field schema_version must be 1")
+    for code, count in metrics["tool_error_code_counts"].items():
+        if not isinstance(code, str):
+            raise ValueError("tool_quality field tool_error_code_counts keys must be str")
+        if not isinstance(count, int):
+            raise ValueError(f"tool_quality field tool_error_code_counts[{code}] must be int")
+    for code, rate in metrics["tool_error_code_rates"].items():
+        if not isinstance(code, str):
+            raise ValueError("tool_quality field tool_error_code_rates keys must be str")
+        if not isinstance(rate, float):
+            raise ValueError(f"tool_quality field tool_error_code_rates[{code}] must be float")
+    return metrics
+
+
+def derive_human_intervention_metrics(
+    tool_call_count,
+    tool_intervention_counts,
+    security_event_counts,
+    tool_error_code_counts,
+):
+    tool_call_count = int(tool_call_count or 0)
+    tool_intervention_counts = _int_counts(tool_intervention_counts)
+    security_event_counts = _int_counts(security_event_counts)
+    tool_error_code_counts = _int_counts(tool_error_code_counts)
+    approval_denied_count = security_event_counts.get("approval_denied", 0)
+    read_only_block_count = security_event_counts.get("read_only_block", 0)
+    intervention_count = approval_denied_count + read_only_block_count
+    intervention_by_event = {
+        event: security_event_counts.get(event, 0)
+        for event in HUMAN_INTERVENTION_SECURITY_EVENTS
+        if security_event_counts.get(event, 0)
+    }
+    intervention_by_error_code = {
+        code: tool_error_code_counts.get(code, 0)
+        for code in HUMAN_INTERVENTION_ERROR_CODES
+        if tool_error_code_counts.get(code, 0)
+    }
+    metrics = {
+        "schema_version": HUMAN_INTERVENTION_METRICS_SCHEMA_VERSION,
+        "intervention_count": intervention_count,
+        "intervention_rate": float(_safe_ratio(intervention_count, tool_call_count)),
+        "approval_denied_count": approval_denied_count,
+        "approval_denied_rate": float(_safe_ratio(approval_denied_count, tool_call_count)),
+        "read_only_block_count": read_only_block_count,
+        "read_only_block_rate": float(_safe_ratio(read_only_block_count, tool_call_count)),
+        "intervention_by_tool": tool_intervention_counts,
+        "intervention_by_event": intervention_by_event,
+        "intervention_by_error_code": intervention_by_error_code,
+    }
+    return validate_human_intervention_metrics_schema(metrics)
+
+
+def validate_human_intervention_metrics_schema(metrics):
+    if not isinstance(metrics, dict):
+        raise ValueError("human_intervention metrics must be a dict")
+    for field, expected_type in HUMAN_INTERVENTION_METRICS_SCHEMA.items():
+        if field not in metrics:
+            raise ValueError(f"missing human_intervention field: {field}")
+        value = metrics[field]
+        if expected_type is float:
+            if not isinstance(value, float):
+                raise ValueError(f"human_intervention field {field} must be float")
+            continue
+        if not isinstance(value, expected_type):
+            raise ValueError(f"human_intervention field {field} must be {expected_type.__name__}")
+    if metrics["schema_version"] != HUMAN_INTERVENTION_METRICS_SCHEMA_VERSION:
+        raise ValueError("human_intervention field schema_version must be 1")
+    for field in ("intervention_by_tool", "intervention_by_event", "intervention_by_error_code"):
+        for key, count in metrics[field].items():
+            if not isinstance(key, str):
+                raise ValueError(f"human_intervention field {field} keys must be str")
+            if not isinstance(count, int):
+                raise ValueError(f"human_intervention field {field}[{key}] must be int")
+    return metrics
+
+
+def estimate_model_cost_usd(model, input_tokens, output_tokens, cached_tokens):
+    prices = MODEL_PRICE_TABLE_USD_PER_1M.get(str(model or "").strip())
+    if not prices:
+        return 0.0
+    input_tokens = _safe_int(input_tokens)
+    output_tokens = _safe_int(output_tokens)
+    cached_tokens = _safe_int(cached_tokens)
+    cached_tokens = min(max(0, cached_tokens), max(0, input_tokens))
+    billable_input_tokens = max(0, input_tokens - cached_tokens)
+    input_cost = billable_input_tokens / 1_000_000 * float(prices.get("input", 0.0))
+    cached_read_cost = cached_tokens / 1_000_000 * float(prices.get("cache_read", 0.0))
+    output_cost = output_tokens / 1_000_000 * float(prices.get("output", 0.0))
+    return input_cost + cached_read_cost + output_cost
+
+
+def derive_model_roi_metrics(model_call_rows):
+    rows = [dict(row or {}) for row in model_call_rows or []]
+    model_call_count = len(rows)
+    input_tokens = sum(_safe_int(row.get("input_tokens")) for row in rows)
+    output_tokens = sum(_safe_int(row.get("output_tokens")) for row in rows)
+    total_tokens = sum(_safe_int(row.get("total_tokens")) for row in rows)
+    cached_tokens = sum(_safe_int(row.get("cached_tokens")) for row in rows)
+    cache_hit_count = sum(1 for row in rows if bool(row.get("cache_hit")))
+    durations = [float(row.get("duration_ms")) for row in rows if row.get("duration_ms") is not None]
+    estimated_cost_usd = sum(
+        estimate_model_cost_usd(
+            row.get("model", ""),
+            row.get("input_tokens", 0),
+            row.get("output_tokens", 0),
+            row.get("cached_tokens", 0),
+        )
+        for row in rows
+    )
+    metrics = {
+        "schema_version": MODEL_ROI_METRICS_SCHEMA_VERSION,
+        "model_call_count": model_call_count,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_count": cache_hit_count,
+        "cache_hit_rate": float(_safe_ratio(cache_hit_count, model_call_count)),
+        "cached_token_ratio": float(_safe_ratio(cached_tokens, input_tokens)),
+        "estimated_cost_usd": float(estimated_cost_usd),
+        "avg_estimated_cost_usd": float(_safe_ratio(estimated_cost_usd, model_call_count)),
+        "avg_model_duration_ms": float(_safe_mean(durations)),
+    }
+    return validate_model_roi_metrics_schema(metrics)
+
+
+def validate_model_roi_metrics_schema(metrics):
+    if not isinstance(metrics, dict):
+        raise ValueError("model_roi metrics must be a dict")
+    for field, expected_type in MODEL_ROI_METRICS_SCHEMA.items():
+        if field not in metrics:
+            raise ValueError(f"missing model_roi field: {field}")
+        value = metrics[field]
+        if expected_type is float:
+            if not isinstance(value, float):
+                raise ValueError(f"model_roi field {field} must be float")
+            continue
+        if not isinstance(value, expected_type):
+            raise ValueError(f"model_roi field {field} must be {expected_type.__name__}")
+    if metrics["schema_version"] != MODEL_ROI_METRICS_SCHEMA_VERSION:
+        raise ValueError("model_roi field schema_version must be 1")
+    return metrics
+
+
+def _model_call_row_from_event(event):
+    completion_metadata = event.get("completion_metadata")
+    if not isinstance(completion_metadata, dict):
+        completion_metadata = {}
+    return {
+        "model": completion_metadata.get("model", event.get("model", "")),
+        "duration_ms": event.get("duration_ms"),
+        "input_tokens": completion_metadata.get("input_tokens", event.get("input_tokens", 0)),
+        "output_tokens": completion_metadata.get("output_tokens", event.get("output_tokens", 0)),
+        "total_tokens": completion_metadata.get("total_tokens", event.get("total_tokens", 0)),
+        "cached_tokens": completion_metadata.get("cached_tokens", event.get("cached_tokens", 0)),
+        "cache_hit": completion_metadata.get("cache_hit", event.get("cache_hit", False)),
+    }
 
 
 def _parse_iso8601(value):
@@ -87,11 +364,14 @@ def aggregate_run_artifacts(runs_root):
     run_dirs = sorted(path for path in runs_root.glob("*") if path.is_dir())
     reports = []
     tool_status_counts = {}
+    tool_error_code_counts = {}
+    tool_intervention_counts = {}
     tool_name_counts = {}
     security_event_counts = {}
     run_durations = []
     tool_durations = []
     prompt_durations = []
+    model_call_rows = []
     stop_reasons = {}
 
     for run_dir in run_dirs:
@@ -106,6 +386,8 @@ def aggregate_run_artifacts(runs_root):
         for event in events:
             if event.get("event") == "prompt_built" and event.get("duration_ms") is not None:
                 prompt_durations.append(float(event["duration_ms"]))
+            if event.get("event") in {"model_parsed", "model_completed"}:
+                model_call_rows.append(_model_call_row_from_event(event))
             if event.get("event") != "tool_executed":
                 continue
             tool_name = str(event.get("name", "")).strip()
@@ -114,9 +396,14 @@ def aggregate_run_artifacts(runs_root):
             tool_status = str(event.get("tool_status", "")).strip()
             if tool_status:
                 tool_status_counts[tool_status] = tool_status_counts.get(tool_status, 0) + 1
+            tool_error_code = str(event.get("tool_error_code", "")).strip()
+            if tool_error_code:
+                tool_error_code_counts[tool_error_code] = tool_error_code_counts.get(tool_error_code, 0) + 1
             security_event = str(event.get("security_event_type", "")).strip()
             if security_event:
                 security_event_counts[security_event] = security_event_counts.get(security_event, 0) + 1
+                if security_event in HUMAN_INTERVENTION_SECURITY_EVENTS and tool_name:
+                    tool_intervention_counts[tool_name] = tool_intervention_counts.get(tool_name, 0) + 1
             if event.get("duration_ms") is not None:
                 tool_durations.append(float(event["duration_ms"]))
 
@@ -135,6 +422,7 @@ def aggregate_run_artifacts(runs_root):
         stop_reason = str(report.get("stop_reason", "")).strip()
         if stop_reason:
             stop_reasons[stop_reason] = stop_reasons.get(stop_reason, 0) + 1
+    tool_call_count = sum(tool_status_counts.values())
 
     return {
         "run_count": len(reports) if reports else len(run_dirs),
@@ -146,6 +434,19 @@ def aggregate_run_artifacts(runs_root):
         "avg_cached_tokens": _safe_mean(cached_tokens),
         "prefix_reuse_rate": _safe_ratio(sum(1 for reused in prefix_reused if reused), len(prefix_reused)),
         "tool_status_counts": tool_status_counts,
+        "tool_error_code_counts": tool_error_code_counts,
+        "tool_quality": derive_tool_quality_metrics(
+            tool_status_counts,
+            tool_error_code_counts,
+            security_event_counts,
+        ),
+        "human_intervention": derive_human_intervention_metrics(
+            tool_call_count,
+            tool_intervention_counts,
+            security_event_counts,
+            tool_error_code_counts,
+        ),
+        "model_roi": derive_model_roi_metrics(model_call_rows),
         "tool_name_counts": tool_name_counts,
         "security_event_counts": security_event_counts,
         "stop_reason_counts": stop_reasons,
@@ -685,7 +986,7 @@ def _provider_profile(provider):
         return {
             "provider": provider,
             "status": "ready",
-            "model": os.environ.get("OPENAI_MODEL", "gpt-5.4"),
+            "model": os.environ.get("OPENAI_MODEL", "gpt-5.4-mini"),
             "base_url": os.environ.get("OPENAI_API_BASE", "https://api.openai.com/v1"),
             "api_key": api_key,
         }

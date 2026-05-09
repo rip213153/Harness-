@@ -754,7 +754,7 @@ def test_build_agent_uses_openai_provider_by_default(tmp_path):
             agent = mini_pkg.build_agent(args)
 
     mock_openai.assert_called_once()
-    assert mock_openai.call_args.kwargs["model"] == "gpt-5.4"
+    assert mock_openai.call_args.kwargs["model"] == "gpt-5.4-mini"
     assert mock_openai.call_args.kwargs["base_url"] == "https://www.right.codes/codex/v1"
     assert mock_openai.call_args.kwargs["api_key"] == "sk-test"
     assert agent.model_client is fake_client

@@ -94,7 +94,7 @@ uv run pico --provider ollama --model qwen3.5:4b
 ```bash
 export OPENAI_API_BASE="https://your-api.example/v1"
 export OPENAI_API_KEY="your-api-key"
-export OPENAI_MODEL="gpt-5.4"
+export OPENAI_MODEL="gpt-5.4-mini"
 uv run pico --provider openai
 ```
 
