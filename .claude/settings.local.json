@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls /tmp/garden-skills/ 2>&1)",
+      "Read(//tmp/**)",
+      "Bash(ls -la ~/.claude/skills/ 2>&1)",
+      "Read(//c/Users/rip/.claude/**)",
+      "Read(//tmp/garden-skills/skills/web-design-engineer/**)",
+      "Read(//e/tmp/garden-skills/skills/web-design-engineer/**)",
+      "Read(//tmp/garden-skills/skills/web-video-presentation/**)",
+      "Read(//e/tmp/garden-skills/skills/web-video-presentation/**)",
+      "Bash(mkdir -p ~/.claude/skills/)",
+      "Bash(cp -r /tmp/garden-skills/skills/web-design-engineer ~/.claude/skills/)",
+      "Bash(cp -r /tmp/garden-skills/skills/web-video-presentation ~/.claude/skills/)",
+      "Bash(powershell -Command '$PSVersionTable.PSVersion')",
+      "Bash(powershell -Command 'Get-Command pwsh -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source')",
+      "Read(//c/Program Files/PowerShell/7/**)",
+      "Read(//c/Program Files \\(x86\\)/PowerShell/7/**)",
+      "Bash(pwsh -NoProfile -Command '$PSVersionTable.PSVersion')"
+    ],
+    "additionalDirectories": [
+      "C:\\Users\\rip\\.claude"
+    ]
+  }
+}

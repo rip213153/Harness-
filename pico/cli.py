@@ -11,15 +11,20 @@ import shutil
 import sys
 import textwrap
 
+from .config import load_project_env, provider_env
 from .models import AnthropicCompatibleModelClient, OllamaModelClient, OpenAICompatibleModelClient
 from .runtime import Pico, SessionStore
+from .sandbox import SandboxConfig
 from .workspace import WorkspaceContext, middle
 
 DEFAULT_SECRET_ENV_NAMES = (
+    "PICO_OPENAI_API_KEY",
     "OPENAI_API_KEY",
     "OPENAI_API_TOKEN",
+    "PICO_ANTHROPIC_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "PICO_RIGHT_CODES_API_KEY",
     "RIGHT_CODES_API_KEY",
     "GITHUB_PAT",
     "GH_PAT",
@@ -49,11 +54,18 @@ HELP_DETAILS = textwrap.dedent(
 DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
-DEFAULT_OPENAI_BASE_URL = "https://www.right.codes/codex/v1"
+DEFAULT_OPENAI_BASE_URL = "https://www.right.codes/codex-pro/v1"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 DEFAULT_ANTHROPIC_BASE_URL = "https://www.right.codes/claude/v1"
 LEGACY_SECRET_ENV_NAMES_VAR = "MINI_CODING_AGENT_SECRET_ENV_NAMES"
 SECRET_ENV_NAMES_VAR = "PICO_SECRET_ENV_NAMES"
+
+
+def _env_bool(name, default=False):
+    value = os.environ.get(name)
+    if value is None or str(value).strip() == "":
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _effective_model(args, provider):
@@ -65,24 +77,16 @@ def _effective_model(args, provider):
     if explicit_model:
         return explicit_model
     if provider == "openai":
-        model = os.environ.get("OPENAI_MODEL")
+        model = provider_env("PICO_OPENAI_MODEL", ("OPENAI_MODEL",))
         if model:
             return model
         return DEFAULT_OPENAI_MODEL
     if provider == "anthropic":
-        model = os.environ.get("ANTHROPIC_MODEL")
+        model = provider_env("PICO_ANTHROPIC_MODEL", ("ANTHROPIC_MODEL",))
         if model:
             return model
         return DEFAULT_ANTHROPIC_MODEL
     return DEFAULT_OLLAMA_MODEL
-
-
-def _first_env(*names):
-    for name in names:
-        value = os.environ.get(name)
-        if value:
-            return value
-    return ""
 
 
 def _configured_secret_names(args):# 根据默认名单、环境变量和 CLI 参数综合得出最终的 secret 环境变量名单。优先级是：默认名单 < 环境变量（支持两个变量，兼容旧版本） < CLI 参数（可以多次指定）。最终返回一个排序后的列表。
@@ -100,14 +104,30 @@ def _configured_secret_names(args):# 根据默认名单、环境变量和 CLI �
     return sorted(configured_secret_names)
 
 
+def _sandbox_config(args):
+    mode = getattr(args, "sandbox", None) or os.environ.get("PICO_SANDBOX") or "auto"
+    network = getattr(args, "sandbox_network", None) or os.environ.get("PICO_SANDBOX_NETWORK") or "ask"
+    cli_fail = getattr(args, "sandbox_fail_if_unavailable", None)
+    fail_if_unavailable = (
+        bool(cli_fail)
+        if cli_fail is not None
+        else _env_bool("PICO_SANDBOX_FAIL_IF_UNAVAILABLE", False)
+    )
+    return SandboxConfig.from_values(
+        mode=mode,
+        network=network,
+        fail_if_unavailable=fail_if_unavailable,
+    )
+
+
 def _build_model_client(args):
     provider = getattr(args, "provider", "openai")
     # CLI 只负责把 provider 选择翻译成具体 client。
     # 真正的提示词格式、缓存支持、HTTP 协议差异，都封装在 models.py 里。
     if provider == "openai":
         model = _effective_model(args, provider)
-        base_url = getattr(args, "base_url", None) or os.environ.get("OPENAI_API_BASE") or DEFAULT_OPENAI_BASE_URL
-        api_key = os.environ.get("OPENAI_API_KEY", "")
+        base_url = getattr(args, "base_url", None) or provider_env("PICO_OPENAI_API_BASE", ("OPENAI_API_BASE",), DEFAULT_OPENAI_BASE_URL)
+        api_key = provider_env("PICO_OPENAI_API_KEY", ("OPENAI_API_KEY",))
         return OpenAICompatibleModelClient(
             model=model,
             base_url=base_url,
@@ -117,8 +137,11 @@ def _build_model_client(args):
         )
     if provider == "anthropic":
         model = _effective_model(args, provider)
-        base_url = getattr(args, "base_url", None) or os.environ.get("ANTHROPIC_API_BASE") or DEFAULT_ANTHROPIC_BASE_URL
-        api_key = _first_env("ANTHROPIC_API_KEY", "RIGHT_CODES_API_KEY", "OPENAI_API_KEY")
+        base_url = getattr(args, "base_url", None) or provider_env("PICO_ANTHROPIC_API_BASE", ("ANTHROPIC_API_BASE",), DEFAULT_ANTHROPIC_BASE_URL)
+        api_key = provider_env(
+            "PICO_ANTHROPIC_API_KEY",
+            ("ANTHROPIC_API_KEY", "PICO_RIGHT_CODES_API_KEY", "RIGHT_CODES_API_KEY", "PICO_OPENAI_API_KEY", "OPENAI_API_KEY"),
+        )
         return AnthropicCompatibleModelClient(
             model=model,
             base_url=base_url,
@@ -199,11 +222,12 @@ def build_agent(args):
     它是整个程序启动链路里最靠近 runtime 的装配点。`main()` 先调它，
     得到 agent 后，后面无论是 one-shot 还是 REPL 模式，都会落到 `ask()`。
     """
-    # 这里是 CLI 到 runtime 的装配点：
-    # 先整理 secret 名单，再采集工作区快照，随后决定是恢复旧 session
-    # 还是创建一个新的 Pico 实例。
-    configured_secret_names = _configured_secret_names(args)# 根据默认名单、环境变量和 CLI 参数综合得出最终的 secret 环境变量名单。
+    # 这里是 CLI 到 runtime 的装配点：先采集工作区并加载项目级环境，
+    # 再整理 secret 名单、模型后端和 session。
     workspace = WorkspaceContext.build(args.cwd)
+    load_project_env(workspace.repo_root)
+    configured_secret_names = _configured_secret_names(args)# 根据默认名单、环境变量和 CLI 参数综合得出最终的 secret 环境变量名单。
+    sandbox_config = _sandbox_config(args)
     store = SessionStore(workspace.repo_root + "/.pico/sessions")
     model = _build_model_client(args)
     session_id = args.resume
@@ -219,6 +243,7 @@ def build_agent(args):
             max_steps=args.max_steps,
             max_new_tokens=args.max_new_tokens,
             secret_env_names=configured_secret_names,
+            sandbox_config=sandbox_config,
         )
     return Pico(# 创建一个新的 Pico 实例。这个实例会有一个全新的 session，之前的对话历史和记忆状态都不会被加载进来。
         model_client=model,
@@ -228,6 +253,7 @@ def build_agent(args):
         max_steps=args.max_steps,
         max_new_tokens=args.max_new_tokens,
         secret_env_names=configured_secret_names,
+        sandbox_config=sandbox_config,
     )
 
 
@@ -242,7 +268,7 @@ def build_arg_parser():
     parser.add_argument(
         "--model",
         default=None,
-        help="Model name override. Defaults to qwen3.5:4b for Ollama, OPENAI_MODEL for openai, and ANTHROPIC_MODEL for anthropic when set.",
+        help="Model name override. Defaults to qwen3.5:4b for Ollama, PICO_OPENAI_MODEL for openai, and PICO_ANTHROPIC_MODEL for anthropic when set.",
     )
     parser.add_argument("--host", default=DEFAULT_OLLAMA_HOST, help="Ollama server URL.")
     parser.add_argument("--base-url", default=None, help="Provider API base URL for openai or anthropic.")
@@ -250,6 +276,14 @@ def build_arg_parser():
     parser.add_argument("--openai-timeout", type=int, default=300, help="OpenAI-compatible request timeout in seconds.")
     parser.add_argument("--resume", default=None, help="Session id to resume or 'latest'.")
     parser.add_argument("--approval", choices=("ask", "auto", "never"), default="ask", help="Approval policy for risky tools.")
+    parser.add_argument("--sandbox", choices=("auto", "guarded", "off"), default=None, help="Operation sandbox mode.")
+    parser.add_argument("--sandbox-network", choices=("ask", "allow", "deny"), default=None, help="Sandbox network policy for shell commands.")
+    parser.add_argument(
+        "--sandbox-fail-if-unavailable",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reject shell commands if a requested sandbox backend is unavailable.",
+    )
     parser.add_argument(
         "--secret-env-name",
         dest="secret_env_names",

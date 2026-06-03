@@ -312,7 +312,7 @@ class OpenAICompatibleModelClient:
 
         # 有些兼容后端返回普通 JSON，有些返回 SSE。
         # 这里两种都接住，并尽量统一抽取文本和 usage/cache 元数据。
-        if content_type.startswith("text/event-stream") or body_text.lstrip().startswith("data:"):
+        if content_type.startswith("text/event-stream") or body_text.lstrip().startswith("data:") or body_text.lstrip().startswith("event:"):
             text, response_data = _extract_openai_response_from_sse(body_text)
             if isinstance(response_data, dict) and response_data:
                 # 这些元数据会一路传回 runtime，进入 trace 和 report，

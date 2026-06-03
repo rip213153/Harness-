@@ -1,7 +1,10 @@
 import os
 import shlex
+import subprocess
 import sys
 from unittest.mock import patch
+
+import pytest
 
 from pico import FakeModelClient, MiniAgent, SessionStore, WorkspaceContext
 from pico import cli as mini_cli
@@ -38,7 +41,12 @@ def test_workspace_escape_is_rejected(tmp_path):
 def test_symlink_path_traversal_is_rejected(tmp_path):
     outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
-    (tmp_path / "linked.txt").symlink_to(outside)
+    try:
+        (tmp_path / "linked.txt").symlink_to(outside)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows account cannot create symlinks without developer mode or SeCreateSymbolicLinkPrivilege")
+        raise
     agent = build_agent(tmp_path, [])
 
     result = agent.run_tool("read_file", {"path": "linked.txt"})
@@ -52,6 +60,25 @@ def test_risky_tool_deny_behavior(tmp_path):
     result = agent.run_tool("run_shell", {"command": "echo hi", "timeout": 20})
 
     assert result == "error: approval denied for run_shell"
+
+
+def test_read_only_file_writes_are_rejected(tmp_path):
+    agent = build_agent(tmp_path, [], read_only=True)
+
+    write_result = agent.run_tool("write_file", {"path": "notes.txt", "content": "nope\n"})
+    patch_result = agent.run_tool("patch_file", {"path": "README.md", "old_text": "demo", "new_text": "changed"})
+
+    assert write_result == "error: approval denied for write_file"
+    assert patch_result == "error: approval denied for patch_file"
+
+
+def test_read_only_shell_redirection_is_rejected_by_sandbox(tmp_path):
+    agent = build_agent(tmp_path, [], read_only=True, approval_policy="auto")
+
+    result = agent.run_tool("run_shell", {"command": "echo hi > README.md", "timeout": 20})
+
+    assert "sandbox denied run_shell" in result
+    assert agent._last_tool_result_metadata["tool_error_code"] == "sandbox_denied"
 
 
 def test_cli_build_agent_wires_secret_env_names_from_parser(tmp_path):
@@ -126,13 +153,53 @@ def test_cli_build_agent_reads_secret_names_from_environment_config(tmp_path):
         assert agent.secret_env_summary()["secret_env_names"] == ["MCA_CUSTOM_SECRET"]
 
 
+def test_cli_build_agent_loads_project_env_secrets_before_redaction_setup(tmp_path):
+    class DummyModelClient:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def complete(self, prompt, max_new_tokens):
+            raise AssertionError("model should not be invoked")
+
+    secret = "sk-project-openai-secret"
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(f"PICO_OPENAI_API_KEY={secret}\n", encoding="utf-8")
+
+    with patch.dict(os.environ, {}, clear=True), patch("pico.cli.OpenAICompatibleModelClient", DummyModelClient):
+        args = mini_cli.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "openai"])
+        agent = mini_cli.build_agent(args)
+
+        assert agent.secret_env_summary()["secret_env_names"] == ["PICO_OPENAI_API_KEY"]
+        state = TaskState.create(run_id="run_001", task_id="task_001", user_request="Mask project env secret")
+        agent.run_store.start_run(state)
+        payload = {"command": f"echo {secret}", "result": secret}
+        agent.emit_trace(state, "tool_executed", payload)
+        agent.run_store.write_report(
+            state,
+            agent.redact_artifact({"task_state": state.to_dict(), "payload": payload}),
+        )
+
+    run_dir = agent.run_store.run_dir(state.run_id)
+    trace_text = (run_dir / "trace.jsonl").read_text(encoding="utf-8")
+    report_text = (run_dir / "report.json").read_text(encoding="utf-8")
+
+    assert secret not in trace_text
+    assert secret not in report_text
+    assert "<redacted>" in trace_text
+    assert "<redacted>" in report_text
+
+
 def test_run_shell_uses_allowlisted_environment_only(tmp_path):
     secret = "shh-allowlist-secret"
     agent = build_agent(tmp_path, [], approval_policy="auto")
     script = 'import os; print(os.getenv("MCA_ALLOWLIST_SECRET", "missing"))'
-    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    if os.name == "nt":
+        command = subprocess.list2cmdline([sys.executable, "-c", script])
+    else:
+        command = " ".join(shlex.quote(part) for part in [sys.executable, "-c", script])
 
-    with patch.dict(os.environ, {"MCA_ALLOWLIST_SECRET": secret}, clear=False):
+    with patch.dict(os.environ, {"MCA_ALLOWLIST_SECRET": secret}, clear=False), patch("builtins.input", return_value="y"):
         result = agent.run_tool("run_shell", {"command": command, "timeout": 20})
 
     assert secret not in result

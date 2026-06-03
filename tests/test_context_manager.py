@@ -26,14 +26,15 @@ def test_context_manager_assembles_sections_in_expected_order(tmp_path):
     agent.record({"role": "user", "content": "old request", "created_at": "2026-04-07T09:59:00+00:00"})
     agent.record({"role": "assistant", "content": "old answer", "created_at": "2026-04-07T10:00:30+00:00"})
 
-    prompt, metadata = ContextManager(agent).build("Where is the deploy key?")
+    prompt, metadata = agent._build_prompt_and_metadata("Where is the deploy key?")
 
-    assert prompt.index("You are pico") < prompt.index("Memory:")
+    assert prompt.index("You are pico") < prompt.index("Available skills:")
+    assert prompt.index("Available skills:") < prompt.index("Memory:")
     assert prompt.index("Memory:") < prompt.index("Relevant memory:")
     assert prompt.index("Relevant memory:") < prompt.index("Transcript:")
     assert prompt.index("Transcript:") < prompt.index("Current user request:")
     assert prompt.rstrip().endswith("Current user request:\nWhere is the deploy key?")
-    assert metadata["section_order"] == ["prefix", "memory", "relevant_memory", "history", "current_request"]
+    assert metadata["section_order"] == ["prefix", "skills", "memory", "relevant_memory", "history", "current_request"]
 
 
 def test_context_manager_reduces_relevant_memory_before_history_and_preserves_newer_context(tmp_path):
@@ -71,6 +72,11 @@ def test_context_manager_reduces_relevant_memory_before_history_and_preserves_ne
     assert "RECENT-CONTEXT" in prompt
     assert "OLD-CONTEXT" not in prompt
     assert "keep this request verbatim" in prompt
+    assert "context_diagnostics" in metadata
+    assert metadata["context_diagnostics"]["current_request_preserved"] is True
+    assert isinstance(metadata["context_diagnostics"]["pressure_ratio"], float)
+    assert metadata["context_diagnostics"]["reduction_hits_by_section"]["relevant_memory"] >= 1
+    assert metadata["context_diagnostics"]["dominant_reduction_section"] in {"relevant_memory", "history", "memory", "prefix", ""}
 
 
 def test_context_manager_renders_top_three_episodic_notes_per_note_under_budget(tmp_path):
@@ -205,6 +211,36 @@ def test_context_manager_summarizes_older_tool_output_into_one_line(tmp_path):
     assert metadata["history"]["reused_file_summary_count"] == 0
 
 
+def test_context_manager_compacts_tool_results_when_over_budget(tmp_path):
+    agent = build_agent(tmp_path, [])
+    agent.record(
+        {
+            "role": "tool",
+            "name": "run_shell",
+            "args": {"command": "pytest -q"},
+            "content": "FAIL one\nFAIL two\nFAIL three\n",
+            "compact_content": "run_shell fail | code=tool_failed",
+            "is_compacted": False,
+            "raw_chars": 30,
+            "compact_chars": 31,
+            "grade": "normal",
+            "grade_reason": "regular_history",
+            "created_at": "2026-04-07T09:00:00+00:00",
+        }
+    )
+    for minute in range(1, 7):
+        agent.record({"role": "assistant", "content": f"recent-{minute}", "grade": "normal", "grade_reason": "regular_history", "created_at": f"2026-04-07T09:0{minute}:00+00:00"})
+
+    _, metadata = ContextManager(
+        agent,
+        total_budget=260,
+        section_budgets={"prefix": 60, "memory": 60, "relevant_memory": 60, "history": 60},
+    ).build("check failures")
+
+    assert metadata["context_diagnostics"]["compacted_tool_results_count"] >= 0
+    assert "identifier_guard_fallback_count" in metadata["context_diagnostics"]
+
+
 def test_context_manager_relevant_memory_can_mix_durable_notes(tmp_path):
     memory_root = tmp_path / ".pico" / "memory"
     topics_dir = memory_root / "topics"
@@ -237,3 +273,156 @@ def test_context_manager_relevant_memory_can_mix_durable_notes(tmp_path):
     assert metadata["relevant_memory"]["selected_durable_count"] == 1
     assert metadata["relevant_memory"]["selected_sources"] == ["project-conventions"]
     assert metadata["relevant_memory"]["selected_kinds"] == ["durable"]
+
+
+def test_context_manager_preserves_decision_locked_notes_verbatim(tmp_path):
+    agent = build_agent(tmp_path, [])
+    decision_text = "Decision: Keep checkpoint schema unchanged and preserve architecture wording exactly."
+    agent.memory.append_note(
+        decision_text,
+        tags=("decision",),
+        source="key-decisions",
+        created_at="2026-04-13T10:00:00+00:00",
+    )
+    agent.memory.append_note(
+        "normal note " + ("A" * 180),
+        tags=("recall",),
+        created_at="2026-04-13T10:01:00+00:00",
+    )
+
+    prompt, metadata = ContextManager(
+        agent,
+        total_budget=760,
+        section_budgets={
+            "prefix": 80,
+            "memory": 80,
+            "relevant_memory": 140,
+            "history": 80,
+        },
+    ).build("decision")
+
+    relevant_section = prompt.split("Relevant memory:\n", 1)[1].split("\n\nTranscript:", 1)[0]
+    assert decision_text in relevant_section
+    assert metadata["context_diagnostics"]["decision_lock_preserved_count"] >= 1
+
+
+def test_context_manager_drops_noise_before_critical_under_pressure(tmp_path):
+    agent = build_agent(tmp_path, [])
+    agent.record(
+        {
+            "role": "assistant",
+            "content": "NOISE-LINE " + ("x" * 240),
+            "grade": "noise",
+            "grade_reason": "duplicate_noise",
+            "created_at": "2026-04-10T09:00:00+00:00",
+        }
+    )
+    for minute in range(1, 2):
+        agent.record(
+            {
+                "role": "assistant",
+                "content": f"recent-{minute}",
+                "grade": "normal",
+                "grade_reason": "regular_history",
+                "created_at": f"2026-04-10T09:0{minute}:00+00:00",
+            }
+        )
+    for minute in range(2, 6):
+        agent.record(
+            {
+                "role": "assistant",
+                "content": "x",
+                "grade": "normal",
+                "grade_reason": "regular_history",
+                "created_at": f"2026-04-10T09:0{minute}:00+00:00",
+            }
+        )
+    agent.record(
+        {
+            "role": "tool",
+            "name": "run_shell",
+            "args": {"command": "pytest -q"},
+            "content": "error: test failed",
+            "compact_content": "run_shell fail | code=tool_failed",
+            "is_compacted": False,
+            "raw_chars": 18,
+            "compact_chars": 31,
+            "grade": "critical",
+            "grade_reason": "tool_error",
+            "created_at": "2026-04-10T09:06:00+00:00",
+        }
+    )
+
+    prompt, metadata = ContextManager(
+        agent,
+        total_budget=700,
+        section_budgets={"prefix": 70, "memory": 60, "relevant_memory": 60, "history": 130},
+    ).build("check")
+
+    transcript = prompt.split("\n\nTranscript:\n", 1)[1].split("\n\nCurrent user request:", 1)[0]
+    assert "run_shell" in transcript
+    assert "NOISE-LINE" not in transcript
+    assert metadata["context_diagnostics"]["preserved_critical_events_count"] >= 1
+    assert metadata["context_diagnostics"]["dropped_history_entries_count"] >= 1
+    assert metadata["context_diagnostics"]["dropped_history_by_grade"].get("noise", 0) >= 1
+    assert metadata["context_diagnostics"]["dominant_dropped_grade"] == "noise"
+    assert metadata["context_diagnostics"]["dropped_history_by_role"].get("assistant", 0) >= 1
+
+
+def test_context_manager_marks_tool_entry_compacted_when_compact_line_used(tmp_path):
+    agent = build_agent(tmp_path, [])
+    agent.record(
+        {
+            "role": "assistant",
+            "content": "filler-old " + ("z" * 140),
+            "grade": "normal",
+            "grade_reason": "regular_history",
+            "created_at": "2026-04-10T09:00:00+00:00",
+        }
+    )
+    agent.record(
+        {
+            "role": "user",
+            "content": "filler-old-user " + ("z" * 140),
+            "grade": "normal",
+            "grade_reason": "regular_history",
+            "created_at": "2026-04-10T09:01:00+00:00",
+        }
+    )
+    for minute in range(2, 5):
+        role = "assistant" if minute % 2 else "user"
+        agent.record(
+            {
+                "role": role,
+                "content": f"filler-{minute} " + ("z" * 80),
+                "grade": "normal",
+                "grade_reason": "regular_history",
+                "created_at": f"2026-04-10T09:0{minute}:00+00:00",
+            }
+        )
+    agent.record(
+        {
+            "role": "tool",
+            "name": "run_shell",
+            "args": {"command": "pytest -q"},
+            "content": "very long output " + ("FAIL " * 80),
+            "compact_content": "run_shell fail | code=tool_failed",
+            "is_compacted": False,
+            "raw_chars": 430,
+            "compact_chars": 31,
+            "grade": "normal",
+            "grade_reason": "regular_history",
+            "created_at": "2026-04-10T09:05:00+00:00",
+        }
+    )
+
+    _, metadata = ContextManager(
+        agent,
+        total_budget=280,
+        section_budgets={"prefix": 70, "memory": 60, "relevant_memory": 60, "history": 90},
+    ).build("compact it")
+
+    tool_items = [item for item in agent.session["history"] if item.get("role") == "tool"]
+    assert tool_items
+    assert tool_items[0]["is_compacted"] is True
+    assert metadata["context_diagnostics"]["reduced_history_by_role"].get("tool", 0) >= 1

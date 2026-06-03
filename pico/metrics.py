@@ -1,10 +1,10 @@
 import json
-import os
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .config import load_project_env, provider_env
 from .evaluator import run_fixed_benchmark
 from .models import AnthropicCompatibleModelClient, FakeModelClient, OpenAICompatibleModelClient
 from .runtime import Pico, SessionStore
@@ -95,6 +95,22 @@ def _safe_int(value):
     if value in (None, ""):
         return 0
     return int(value)
+
+
+def _merge_counter(target, source):
+    source = dict(source or {})
+    for key, count in source.items():
+        label = str(key or "unknown")
+        target[label] = int(target.get(label, 0)) + int(count)
+    return target
+
+
+def _dominant_counter_key(counter):
+    counter = dict(counter or {})
+    counter = {key: int(value) for key, value in counter.items() if int(value) > 0}
+    if not counter:
+        return ""
+    return max(sorted(counter), key=lambda key: int(counter[key]))
 
 
 def derive_tool_quality_metrics(tool_status_counts, tool_error_code_counts, security_event_counts):
@@ -373,12 +389,102 @@ def aggregate_run_artifacts(runs_root):
     prompt_durations = []
     model_call_rows = []
     stop_reasons = {}
+    reduction_hits_by_section = {}
+    dominant_reduction_section_counts = {}
+    dropped_history_by_grade = {}
+    dropped_history_by_role = {}
+    reduced_history_by_grade = {}
+    reduced_history_by_role = {}
+    dominant_dropped_grade_counts = {}
+    dominant_dropped_role_counts = {}
+    runs_with_context_diagnostics = 0
+    runs_with_skills_diagnostics = 0
+    loaded_skill_name_counts = {}
+    loaded_skill_kind_counts = {}
+    routing_reject_reasons = {}
+    permission_reject_reasons = {}
+    total_skill_load_count = 0
+    multi_skill_load_count = 0
+    total_injected_skill_chars = 0
+    sticky_kept_total = 0
+    sticky_released_total = 0
+    skills_detail_budget_reject_total = 0
 
     for run_dir in run_dirs:
         report_path = run_dir / "report.json"
         trace_path = run_dir / "trace.jsonl"
         if report_path.exists():
-            reports.append(json.loads(report_path.read_text(encoding="utf-8")))
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            reports.append(report)
+            prompt_metadata = report.get("prompt_metadata", {}) or {}
+            context_diagnostics = prompt_metadata.get("context_diagnostics", {}) or {}
+            if context_diagnostics:
+                runs_with_context_diagnostics += 1
+            _merge_counter(
+                reduction_hits_by_section,
+                context_diagnostics.get("reduction_hits_by_section", {}) or {},
+            )
+            dominant_reduction_section = str(
+                context_diagnostics.get("dominant_reduction_section", "")
+            ).strip()
+            if dominant_reduction_section:
+                dominant_reduction_section_counts[dominant_reduction_section] = (
+                    dominant_reduction_section_counts.get(dominant_reduction_section, 0) + 1
+                )
+            _merge_counter(
+                dropped_history_by_grade,
+                context_diagnostics.get("dropped_history_by_grade", {}) or {},
+            )
+            _merge_counter(
+                dropped_history_by_role,
+                context_diagnostics.get("dropped_history_by_role", {}) or {},
+            )
+            _merge_counter(
+                reduced_history_by_grade,
+                context_diagnostics.get("reduced_history_by_grade", {}) or {},
+            )
+            _merge_counter(
+                reduced_history_by_role,
+                context_diagnostics.get("reduced_history_by_role", {}) or {},
+            )
+            skills_diagnostics = prompt_metadata.get("skills_diagnostics", {}) or {}
+            if skills_diagnostics:
+                runs_with_skills_diagnostics += 1
+            for name in skills_diagnostics.get("loaded_skill_names", []) or []:
+                key = str(name).strip()
+                if not key:
+                    continue
+                loaded_skill_name_counts[key] = loaded_skill_name_counts.get(key, 0) + 1
+            for kind in skills_diagnostics.get("loaded_skill_kinds", []) or []:
+                key = str(kind).strip()
+                if not key:
+                    continue
+                loaded_skill_kind_counts[key] = loaded_skill_kind_counts.get(key, 0) + 1
+            _merge_counter(
+                routing_reject_reasons,
+                skills_diagnostics.get("routing_reject_reasons", {}) or {},
+            )
+            _merge_counter(
+                permission_reject_reasons,
+                skills_diagnostics.get("permission_reject_reasons", {}) or {},
+            )
+            total_skill_load_count += int(skills_diagnostics.get("skill_load_count", 0) or 0)
+            if bool(skills_diagnostics.get("multi_skill_load", False)):
+                multi_skill_load_count += 1
+            total_injected_skill_chars += int(skills_diagnostics.get("injected_skill_chars", 0) or 0)
+            sticky_kept_total += int(skills_diagnostics.get("sticky_kept_count", 0) or 0)
+            sticky_released_total += int(skills_diagnostics.get("sticky_released_count", 0) or 0)
+            skills_detail_budget_reject_total += int(skills_diagnostics.get("skills_detail_budget_reject_count", 0) or 0)
+            dominant_dropped_grade = str(context_diagnostics.get("dominant_dropped_grade", "")).strip()
+            if dominant_dropped_grade:
+                dominant_dropped_grade_counts[dominant_dropped_grade] = (
+                    dominant_dropped_grade_counts.get(dominant_dropped_grade, 0) + 1
+                )
+            dominant_dropped_role = str(context_diagnostics.get("dominant_dropped_role", "")).strip()
+            if dominant_dropped_role:
+                dominant_dropped_role_counts[dominant_dropped_role] = (
+                    dominant_dropped_role_counts.get(dominant_dropped_role, 0) + 1
+                )
         events = []
         if trace_path.exists():
             events = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -449,6 +555,45 @@ def aggregate_run_artifacts(runs_root):
         "model_roi": derive_model_roi_metrics(model_call_rows),
         "tool_name_counts": tool_name_counts,
         "security_event_counts": security_event_counts,
+        "context_diagnostics": {
+            "runs_with_context_diagnostics": int(runs_with_context_diagnostics),
+            "context_diagnostics_coverage_rate": float(
+                _safe_ratio(runs_with_context_diagnostics, len(reports) if reports else len(run_dirs))
+            ),
+            "reduction_hits_by_section": reduction_hits_by_section,
+            "dominant_reduction_section_counts": dominant_reduction_section_counts,
+            "dominant_reduction_section": _dominant_counter_key(reduction_hits_by_section),
+            "dropped_history_by_grade": dropped_history_by_grade,
+            "dropped_history_by_role": dropped_history_by_role,
+            "reduced_history_by_grade": reduced_history_by_grade,
+            "reduced_history_by_role": reduced_history_by_role,
+            "dominant_dropped_grade_counts": dominant_dropped_grade_counts,
+            "dominant_dropped_role_counts": dominant_dropped_role_counts,
+            "dominant_dropped_grade": _dominant_counter_key(dropped_history_by_grade),
+            "dominant_dropped_role": _dominant_counter_key(dropped_history_by_role),
+        },
+        "skills_diagnostics": {
+            "runs_with_skills_diagnostics": int(runs_with_skills_diagnostics),
+            "skills_diagnostics_coverage_rate": float(
+                _safe_ratio(runs_with_skills_diagnostics, len(reports) if reports else len(run_dirs))
+            ),
+            "avg_skill_load_count": float(
+                _safe_ratio(total_skill_load_count, len(reports) if reports else len(run_dirs))
+            ),
+            "multi_skill_load_rate": float(
+                _safe_ratio(multi_skill_load_count, len(reports) if reports else len(run_dirs))
+            ),
+            "top_loaded_skills": loaded_skill_name_counts,
+            "loaded_skill_kind_counts": loaded_skill_kind_counts,
+            "routing_reject_reasons": routing_reject_reasons,
+            "permission_reject_reasons": permission_reject_reasons,
+            "avg_injected_skill_chars": float(
+                _safe_ratio(total_injected_skill_chars, len(reports) if reports else len(run_dirs))
+            ),
+            "sticky_kept_total": int(sticky_kept_total),
+            "sticky_released_total": int(sticky_released_total),
+            "skills_detail_budget_reject_total": int(skills_detail_budget_reject_total),
+        },
         "stop_reason_counts": stop_reasons,
         "avg_run_duration_ms": _safe_mean(run_durations),
         "avg_tool_duration_ms": _safe_mean(tool_durations),
@@ -979,25 +1124,26 @@ def _provider_summary_from_artifact(payload):
 
 
 def _provider_profile(provider):
+    load_project_env(Path.cwd())
     if provider == "gpt":
-        api_key = os.environ.get("OPENAI_API_KEY", "")
+        api_key = provider_env("PICO_OPENAI_API_KEY", ("OPENAI_API_KEY",))
         if not api_key:
-            return {"provider": provider, "status": "blocked", "reason": "OPENAI_API_KEY missing"}
+            return {"provider": provider, "status": "blocked", "reason": "PICO_OPENAI_API_KEY or OPENAI_API_KEY missing"}
         return {
             "provider": provider,
             "status": "ready",
-            "model": os.environ.get("OPENAI_MODEL", "gpt-5.4-mini"),
-            "base_url": os.environ.get("OPENAI_API_BASE", "https://api.openai.com/v1"),
+            "model": provider_env("PICO_OPENAI_MODEL", ("OPENAI_MODEL",), "gpt-5.4-mini"),
+            "base_url": provider_env("PICO_OPENAI_API_BASE", ("OPENAI_API_BASE",), "https://api.openai.com/v1"),
             "api_key": api_key,
         }
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    api_key = provider_env("PICO_ANTHROPIC_API_KEY", ("ANTHROPIC_API_KEY",))
     if not api_key:
-        return {"provider": "claude", "status": "blocked", "reason": "ANTHROPIC_API_KEY missing"}
+        return {"provider": "claude", "status": "blocked", "reason": "PICO_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY missing"}
     return {
         "provider": "claude",
         "status": "ready",
-        "model": os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
-        "base_url": os.environ.get("ANTHROPIC_API_BASE", "https://www.right.codes/claude/v1"),
+        "model": provider_env("PICO_ANTHROPIC_MODEL", ("ANTHROPIC_MODEL",), "claude-sonnet-4-6"),
+        "base_url": provider_env("PICO_ANTHROPIC_API_BASE", ("ANTHROPIC_API_BASE",), "https://www.right.codes/claude/v1"),
         "api_key": api_key,
     }
 
@@ -1395,6 +1541,8 @@ def collect_resume_metrics(
     provider_payload = {"providers": []}
     if provider_experiments:
         provider_payload = json.loads(Path(provider_experiments).read_text(encoding="utf-8"))
+    run_context_diagnostics = (runs.get("context_diagnostics") or {})
+    run_skills_diagnostics = (runs.get("skills_diagnostics") or {})
     return {
         "experiment_mode": experiment_mode,
         "real_provider": real_provider if experiment_mode == "real" else "",
@@ -1416,6 +1564,11 @@ def collect_resume_metrics(
             f"Recorded 3 run artifacts per execution and structured runtime metadata across {runs['run_count']} aggregated runs.",
             f"Observed prompt-cache telemetry with average cached tokens of {runs['avg_cached_tokens']:.1f} and cache-hit rate of {runs['cache_hit_rate']:.2%} when available.",
             (
+                "Run-level context diagnostics are available for "
+                f"{int(run_context_diagnostics.get('runs_with_context_diagnostics', 0))}/{int(runs.get('run_count', 0))} runs; "
+                f"dominant budget reduction section is {run_context_diagnostics.get('dominant_reduction_section', '') or 'n/a'}."
+            ),
+            (
                 f"In a real-model long-context experiment ({real_provider}), context reduction shrank average prompt size from "
                 f"{stress['no_context_reduction']['prompt_chars']} to {stress['full']['prompt_chars']} chars."
                 if experiment_mode == "real"
@@ -1423,6 +1576,18 @@ def collect_resume_metrics(
             ),
             f"In the memory dependency experiment, repeated follow-up reads dropped from {memory['memory_off']['repeated_reads']} to {memory['memory_on']['repeated_reads']}.",
             f"In the large-scale memory experiment, repeated reads dropped from {memory_large['variants']['memory_off']['repeated_reads']} to {memory_large['variants']['memory_on']['repeated_reads']} across {memory_large['task_count']} tasks.",
+            (
+                "In run-level history pruning diagnostics, dominant dropped grade is "
+                f"{run_context_diagnostics.get('dominant_dropped_grade', '') or 'n/a'} and dominant dropped role is "
+                f"{run_context_diagnostics.get('dominant_dropped_role', '') or 'n/a'}."
+            ),
+            (
+                "Skill routing diagnostics: "
+                f"avg skill load is {float(run_skills_diagnostics.get('avg_skill_load_count', 0.0)):.2f}, "
+                f"multi-skill load rate is {float(run_skills_diagnostics.get('multi_skill_load_rate', 0.0)):.2%}, "
+                f"and sticky kept/released totals are {int(run_skills_diagnostics.get('sticky_kept_total', 0))}/"
+                f"{int(run_skills_diagnostics.get('sticky_released_total', 0))}."
+            ),
         ],
     }
 
@@ -1435,6 +1600,8 @@ def render_resume_metrics_markdown(metrics):
     memory_large = metrics["memory_large_experiment"]
     context = metrics["context_experiment"]
     security = metrics["security_experiment"]
+    run_context_diagnostics = (runs.get("context_diagnostics") or {})
+    run_skills_diagnostics = (runs.get("skills_diagnostics") or {})
     provider_payload = metrics.get("provider_experiments", {})
     lines = [
         "# Pico Resume Metrics",
@@ -1462,6 +1629,45 @@ def render_resume_metrics_markdown(metrics):
         "## Resume Highlights",
     ]
     lines.extend(f"- {line}" for line in metrics["resume_highlights"])
+    lines.extend(
+        [
+            "",
+            "## Context Experiment Diagnostics",
+            f"- Context matrix configs: {context.get('config_count', 0)}",
+            f"- Average prompt compression ratio: {float(context.get('summary', {}).get('avg_prompt_compression_ratio', 0.0)):.2%}",
+            f"- Max prompt compression ratio: {float(context.get('summary', {}).get('max_prompt_compression_ratio', 0.0)):.2%}",
+            f"- Current request preserved rate: {float(context.get('summary', {}).get('current_request_preserved_rate', 0.0)):.2%}",
+            f"- Average full prompt chars: {float(context.get('summary', {}).get('avg_full_prompt_chars', 0.0)):.2f}",
+            f"- Average raw prompt chars: {float(context.get('summary', {}).get('avg_raw_prompt_chars', 0.0)):.2f}",
+            "",
+            "## Run Context Diagnostics",
+            f"- Runs with diagnostics: {run_context_diagnostics.get('runs_with_context_diagnostics', 0)}",
+            f"- Diagnostics coverage rate: {float(run_context_diagnostics.get('context_diagnostics_coverage_rate', 0.0)):.2%}",
+            f"- Pruning observed: {'yes' if any(int(value or 0) > 0 for value in (run_context_diagnostics.get('reduction_hits_by_section', {}) or {}).values()) else 'no'}",
+            f"- Dominant reduction section: {run_context_diagnostics.get('dominant_reduction_section', '') or '-'}",
+            f"- Dominant dropped grade: {run_context_diagnostics.get('dominant_dropped_grade', '') or '-'}",
+            f"- Dominant dropped role: {run_context_diagnostics.get('dominant_dropped_role', '') or '-'}",
+            f"- Reduction hits by section: {json.dumps(run_context_diagnostics.get('reduction_hits_by_section', {}), sort_keys=True)}",
+            f"- Dropped history by grade: {json.dumps(run_context_diagnostics.get('dropped_history_by_grade', {}), sort_keys=True)}",
+            f"- Dropped history by role: {json.dumps(run_context_diagnostics.get('dropped_history_by_role', {}), sort_keys=True)}",
+            f"- Reduced history by grade: {json.dumps(run_context_diagnostics.get('reduced_history_by_grade', {}), sort_keys=True)}",
+            f"- Reduced history by role: {json.dumps(run_context_diagnostics.get('reduced_history_by_role', {}), sort_keys=True)}",
+            "",
+            "## Skills Diagnostics",
+            f"- Runs with diagnostics: {run_skills_diagnostics.get('runs_with_skills_diagnostics', 0)}",
+            f"- Diagnostics coverage rate: {float(run_skills_diagnostics.get('skills_diagnostics_coverage_rate', 0.0)):.2%}",
+            f"- Average skill load count: {float(run_skills_diagnostics.get('avg_skill_load_count', 0.0)):.2f}",
+            f"- Multi-skill load rate: {float(run_skills_diagnostics.get('multi_skill_load_rate', 0.0)):.2%}",
+            f"- Average injected skill chars: {float(run_skills_diagnostics.get('avg_injected_skill_chars', 0.0)):.2f}",
+            f"- Sticky kept total: {run_skills_diagnostics.get('sticky_kept_total', 0)}",
+            f"- Sticky released total: {run_skills_diagnostics.get('sticky_released_total', 0)}",
+            f"- Skills detail budget rejects: {run_skills_diagnostics.get('skills_detail_budget_reject_total', 0)}",
+            f"- Top loaded skills: {json.dumps(run_skills_diagnostics.get('top_loaded_skills', {}), sort_keys=True)}",
+            f"- Loaded skill kinds: {json.dumps(run_skills_diagnostics.get('loaded_skill_kind_counts', {}), sort_keys=True)}",
+            f"- Routing reject reasons: {json.dumps(run_skills_diagnostics.get('routing_reject_reasons', {}), sort_keys=True)}",
+            f"- Permission reject reasons: {json.dumps(run_skills_diagnostics.get('permission_reject_reasons', {}), sort_keys=True)}",
+        ]
+    )
     providers = provider_payload.get("providers", [])
     if providers:
         lines.extend(["", "## Provider Experiments"])
@@ -1482,6 +1688,8 @@ def render_large_scale_experiment_report(metrics):
     memory_large = metrics["memory_large_experiment"]
     context = metrics["context_experiment"]
     security = metrics["security_experiment"]
+    run_context_diagnostics = (metrics.get("runs", {}) or {}).get("context_diagnostics", {}) or {}
+    run_skills_diagnostics = (metrics.get("runs", {}) or {}).get("skills_diagnostics", {}) or {}
     providers = metrics.get("provider_experiments", {}).get("providers", [])
     report_provider = (
         metrics.get("real_provider")
@@ -1522,6 +1730,33 @@ def render_large_scale_experiment_report(metrics):
         f"- Security event counts: {json.dumps(security['security_event_counts'], sort_keys=True)}",
         f"- Tool error code counts: {json.dumps(security['tool_error_code_counts'], sort_keys=True)}",
         "",
+        "## Run Context Diagnostics",
+        f"- Runs with diagnostics: {run_context_diagnostics.get('runs_with_context_diagnostics', 0)}",
+        f"- Diagnostics coverage rate: {float(run_context_diagnostics.get('context_diagnostics_coverage_rate', 0.0)):.2%}",
+        f"- Pruning observed: {'yes' if any(int(value or 0) > 0 for value in (run_context_diagnostics.get('reduction_hits_by_section', {}) or {}).values()) else 'no'}",
+        f"- Dominant reduction section: {run_context_diagnostics.get('dominant_reduction_section', '') or '-'}",
+        f"- Dominant dropped grade: {run_context_diagnostics.get('dominant_dropped_grade', '') or '-'}",
+        f"- Dominant dropped role: {run_context_diagnostics.get('dominant_dropped_role', '') or '-'}",
+        f"- Reduction hits by section: {json.dumps(run_context_diagnostics.get('reduction_hits_by_section', {}), sort_keys=True)}",
+        f"- Dropped history by grade: {json.dumps(run_context_diagnostics.get('dropped_history_by_grade', {}), sort_keys=True)}",
+        f"- Dropped history by role: {json.dumps(run_context_diagnostics.get('dropped_history_by_role', {}), sort_keys=True)}",
+        f"- Reduced history by grade: {json.dumps(run_context_diagnostics.get('reduced_history_by_grade', {}), sort_keys=True)}",
+        f"- Reduced history by role: {json.dumps(run_context_diagnostics.get('reduced_history_by_role', {}), sort_keys=True)}",
+        "",
+        "## Skills Diagnostics",
+        f"- Runs with diagnostics: {run_skills_diagnostics.get('runs_with_skills_diagnostics', 0)}",
+        f"- Diagnostics coverage rate: {float(run_skills_diagnostics.get('skills_diagnostics_coverage_rate', 0.0)):.2%}",
+        f"- Average skill load count: {float(run_skills_diagnostics.get('avg_skill_load_count', 0.0)):.2f}",
+        f"- Multi-skill load rate: {float(run_skills_diagnostics.get('multi_skill_load_rate', 0.0)):.2%}",
+        f"- Average injected skill chars: {float(run_skills_diagnostics.get('avg_injected_skill_chars', 0.0)):.2f}",
+        f"- Sticky kept total: {run_skills_diagnostics.get('sticky_kept_total', 0)}",
+        f"- Sticky released total: {run_skills_diagnostics.get('sticky_released_total', 0)}",
+        f"- Skills detail budget rejects: {run_skills_diagnostics.get('skills_detail_budget_reject_total', 0)}",
+        f"- Top loaded skills: {json.dumps(run_skills_diagnostics.get('top_loaded_skills', {}), sort_keys=True)}",
+        f"- Loaded skill kinds: {json.dumps(run_skills_diagnostics.get('loaded_skill_kind_counts', {}), sort_keys=True)}",
+        f"- Routing reject reasons: {json.dumps(run_skills_diagnostics.get('routing_reject_reasons', {}), sort_keys=True)}",
+        f"- Permission reject reasons: {json.dumps(run_skills_diagnostics.get('permission_reject_reasons', {}), sort_keys=True)}",
+        "",
         "## Provider Experiments",
     ]
     if providers:
@@ -1541,6 +1776,19 @@ def render_large_scale_experiment_report(metrics):
             f"- Long-context stress scenario: prompt length reduced from {metrics['stress_ablation']['no_context_reduction']['prompt_chars']} to {metrics['stress_ablation']['full']['prompt_chars']}.",
             f"- Large-scale memory experiment: repeated reads reduced from {memory_large['variants']['memory_off']['repeated_reads']} to {memory_large['variants']['memory_on']['repeated_reads']}.",
             f"- Platform facts: {benchmark['task_count']} benchmark tasks, {metrics['facts']['tool_count']} tool types, {metrics['facts']['run_artifact_count']} run artifacts.",
+            (
+                f"- Run-level context diagnostics: dominant reduction section is "
+                f"{run_context_diagnostics.get('dominant_reduction_section', '') or 'n/a'}, "
+                f"dominant dropped grade is {run_context_diagnostics.get('dominant_dropped_grade', '') or 'n/a'}, "
+                f"and dominant dropped role is {run_context_diagnostics.get('dominant_dropped_role', '') or 'n/a'}."
+            ),
+            (
+                "- Skill routing diagnostics: avg skill load is "
+                f"{float(run_skills_diagnostics.get('avg_skill_load_count', 0.0)):.2f}, "
+                f"multi-skill load rate is {float(run_skills_diagnostics.get('multi_skill_load_rate', 0.0)):.2%}, "
+                f"sticky kept/released totals are {int(run_skills_diagnostics.get('sticky_kept_total', 0))}/"
+                f"{int(run_skills_diagnostics.get('sticky_released_total', 0))}."
+            ),
             "",
         ]
     )

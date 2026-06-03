@@ -4,10 +4,12 @@
 如何做参数校验，以及最终如何执行，都是在这里定义的。
 """
 
+import os
 import shutil
 import subprocess
 import textwrap
 from functools import partial
+from pathlib import Path
 
 from .workspace import IGNORED_PATH_NAMES, clip
 
@@ -216,17 +218,38 @@ def tool_run_shell(agent, args):
     timeout = int(args.get("timeout", 20))
     if timeout < 1 or timeout > 120:
         raise ValueError("timeout must be in [1, 120]")
-    result = subprocess.run(
-        command,
-        cwd=agent.root,
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        # 这里传入的是过滤后的环境变量，而不是直接继承整个父 shell 环境，
-        # 目的是减少敏感信息被意外带进命令执行环境的风险。
-        env=agent.shell_env(),
-    )
+    env = agent.shell_env()
+    try:
+        result = subprocess.run(
+            command,
+            cwd=agent.root,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            # 这里传入的是过滤后的环境变量，而不是直接继承整个父 shell 环境，
+            # 目的是减少敏感信息被意外带进命令执行环境的风险。
+            env=env,
+        )
+    except FileNotFoundError:
+        if os.name != "nt":
+            raise
+        powershell = (
+            shutil.which("pwsh")
+            or shutil.which("powershell")
+            or str(Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
+        )
+        if not Path(powershell).exists():
+            raise
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-Command", command],
+            cwd=agent.root,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
     return textwrap.dedent(
         f"""\
         exit_code: {result.returncode}
@@ -285,6 +308,7 @@ def tool_delegate(agent, args):
         read_only=True,
         secret_env_names=agent.secret_env_names,
         shell_env_allowlist=agent.shell_env_allowlist,
+        sandbox_config=agent.sandbox_config,
     )
     # 委派的目标是“调查”，不是“放权执行”。
     # 子 agent 以只读方式运行、步数更少，最后只把结论文本返回给父 agent。

@@ -16,6 +16,7 @@ from pico import (
     WorkspaceContext,
     build_welcome,
 )
+from pico.context_manager import ContextManager
 
 
 def build_workspace(tmp_path):
@@ -36,6 +37,46 @@ def build_agent(tmp_path, outputs, **kwargs):
     )
 
 
+def write_skill_fixture(
+    tmp_path,
+    *,
+    name,
+    description,
+    trigger_keywords=None,
+    kind="execution",
+    side_effects="none",
+    related_tools=None,
+    use_when=None,
+    dont_use_when=None,
+    output="Return a concise execution plan.",
+    body="",
+):
+    skills_root = tmp_path / ".pico" / "skills"
+    skill_dir = skills_root / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(body or f"{name} runbook", encoding="utf-8")
+    index_path = skills_root / "index.json"
+    if index_path.exists():
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+    else:
+        payload = {"skills": []}
+    payload.setdefault("skills", [])
+    payload["skills"].append(
+        {
+            "name": name,
+            "description": description,
+            "use_when": use_when or [],
+            "dont_use_when": dont_use_when or [],
+            "trigger_keywords": trigger_keywords or [],
+            "output": output,
+            "kind": kind,
+            "side_effects": side_effects,
+            "related_tools": related_tools or [],
+        }
+    )
+    index_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def test_agent_runs_tool_then_final(tmp_path):
     (tmp_path / "hello.txt").write_text("alpha\nbeta\n", encoding="utf-8")
     agent = build_agent(
@@ -50,6 +91,13 @@ def test_agent_runs_tool_then_final(tmp_path):
 
     assert answer == "Read the file successfully."
     assert any(item["role"] == "tool" and item["name"] == "read_file" for item in agent.session["history"])
+    tool_item = [item for item in agent.session["history"] if item.get("role") == "tool"][-1]
+    assert tool_item["grade"] in {"normal", "critical"}
+    assert "grade_reason" in tool_item
+    assert "compact_content" in tool_item
+    assert tool_item["is_compacted"] is False
+    assert isinstance(tool_item["raw_chars"], int)
+    assert isinstance(tool_item["compact_chars"], int)
     assert "hello.txt" in agent.session["memory"]["files"]
 
 
@@ -67,6 +115,134 @@ def test_agent_updates_task_summary_on_each_request(tmp_path):
 
     assert agent.ask("Second request") == "Second pass."
     assert agent.session["memory"]["working"]["task_summary"] == "Second request"
+
+
+def test_skill_selection_injects_active_skill_into_skills_section(tmp_path):
+    write_skill_fixture(
+        tmp_path,
+        name="python_test_debug",
+        description="Use when debugging pytest failures.",
+        related_tools=["run_shell", "read_file"],
+        use_when=["Investigate failing Python tests."],
+        body="1. Reproduce with pytest -q.\n2. Inspect traceback.\n3. Patch root cause.\n4. Re-run tests.",
+    )
+    agent = build_agent(
+        tmp_path,
+        [
+            '<skills>{"load_skills":["python_test_debug"],"reason":"Need the pytest debugging runbook before using tools."}</skills>',
+            "<final>Done.</final>",
+        ],
+    )
+
+    assert agent.ask("Please fix the unit tests failing in pytest.") == "Done."
+    prompt = agent.model_client.prompts[-1]
+    metadata = agent.last_prompt_metadata
+
+    assert metadata["section_order"] == ["prefix", "skills", "memory", "relevant_memory", "history", "current_request"]
+    assert "Available skills:" in prompt
+    assert "Active skill detail:" in prompt
+    assert "python_test_debug" in prompt
+    skills_diag = metadata["skills_diagnostics"]
+    assert skills_diag["skill_load_count"] == 1
+    assert skills_diag["loaded_skill_names"] == ["python_test_debug"]
+    assert skills_diag["injected_skill_chars"] > 0
+    assert metadata["sections"]["skills"]["rendered_chars"] <= metadata["sections"]["skills"]["budget_chars"]
+
+
+def test_skill_budget_reject_keeps_available_index_only(tmp_path):
+    write_skill_fixture(
+        tmp_path,
+        name="long_debug",
+        description="Use when debugging failing tests.",
+        body="L" * 980,
+    )
+    agent = build_agent(
+        tmp_path,
+        [
+            '<skills>{"load_skills":["long_debug"],"reason":"Need the debugging skill."}</skills>',
+            "<final>Done.</final>",
+        ],
+    )
+
+    assert agent.ask("Run pytest and debug.") == "Done."
+    prompt = agent.model_client.prompts[-1]
+    metadata = agent.last_prompt_metadata
+
+    assert "Available skills:" in prompt
+    assert "Active skill detail:" not in prompt
+    assert metadata["skills_diagnostics"]["skill_load_count"] == 0
+    assert metadata["skills_diagnostics"]["loaded_skill_body_chars"] == 0
+    assert metadata["skills_diagnostics"]["skills_detail_budget_reject_count"] == 1
+    assert metadata["skills_diagnostics"]["routing_reject_reasons"]["skills_budget_exceeded"] >= 1
+
+
+def test_report_preserves_run_level_skill_budget_reject_diagnostics(tmp_path):
+    write_skill_fixture(
+        tmp_path,
+        name="long_debug",
+        description="Use when debugging pytest failures.",
+        related_tools=["run_shell", "read_file"],
+        use_when=["Investigate failing Python tests."],
+        body="L" * 980,
+    )
+    agent = build_agent(
+        tmp_path,
+        [
+            '<skills>{"load_skills":["long_debug"],"reason":"Need the pytest debugging runbook before using tools."}</skills>',
+            "<final>Done.</final>",
+        ],
+    )
+
+    assert agent.ask("Please fix the unit tests failing in pytest.") == "Done."
+    report = json.loads(agent.run_store.report_path(agent.current_task_state).read_text(encoding="utf-8"))
+    skills_diag = report["prompt_metadata"]["skills_diagnostics"]
+
+    assert skills_diag["skill_proposed_count"] == 1
+    assert skills_diag["skill_load_count"] == 0
+    assert skills_diag["skills_detail_budget_reject_count"] == 1
+    assert skills_diag["routing_reject_reasons"]["skills_budget_exceeded"] >= 1
+
+
+def test_sticky_skill_kept_then_released_after_two_misses_without_related_tools(tmp_path):
+    write_skill_fixture(
+        tmp_path,
+        name="frontend_debug",
+        description="Use when debugging Jest failures.",
+        related_tools=["run_shell"],
+        body="Use jest --runInBand and inspect stack traces.",
+    )
+    agent = build_agent(tmp_path, [])
+    agent.memory.set_task_summary("Debug failing UI checks.")
+
+    agent.apply_skill_selection({"load_skills": ["frontend_debug"], "reason": "Need the Jest debugging runbook."}, "Please debug jest failures.")
+    _, first_meta = agent._build_prompt_and_metadata("Please debug jest failures.")
+    assert first_meta["skills_diagnostics"]["loaded_skill_names"] == ["frontend_debug"]
+
+    _, second_meta = agent._build_prompt_and_metadata("continue")
+    assert second_meta["skills_diagnostics"]["loaded_skill_names"] == ["frontend_debug"]
+    assert second_meta["skills_diagnostics"]["sticky_kept_count"] >= 1
+
+    _, third_meta = agent._build_prompt_and_metadata("continue")
+    assert third_meta["skills_diagnostics"]["loaded_skill_names"] == []
+    assert third_meta["skills_diagnostics"]["sticky_released_count"] >= 1
+
+
+def test_agent_writes_task_compact_note_into_memory(tmp_path):
+    agent = build_agent(tmp_path, ["<final>Done.</final>"], approval_policy="never")
+    assert agent.ask("Implement feature X") == "Done."
+    notes = agent.session["memory"]["episodic_notes"]
+    compact_notes = [n for n in notes if "task_compact" in n.get("tags", [])]
+    assert compact_notes
+    latest = compact_notes[-1]
+    assert latest["source"].startswith("task_compact:")
+    assert "Task compact:" in latest["text"]
+    assert "Architecture decisions (verbatim):" in latest["text"]
+    assert "Modified files and key changes:" in latest["text"]
+    assert "Verification status (pass/fail):" in latest["text"]
+    assert "Unfinished tasks:" in latest["text"]
+    assert "Key constraints:" in latest["text"]
+    assert "Rollback notes:" in latest["text"]
+    assert "Provenance:" in latest["text"]
 
 
 def test_agent_only_stores_reusable_epistemic_notes(tmp_path):
@@ -646,7 +822,7 @@ def test_build_agent_uses_openai_provider_and_model_override(tmp_path):
             "OPENAI_API_KEY": "sk-test",
             "OPENAI_MODEL": "env-model",
         },
-        clear=False,
+        clear=True,
     ):
         with patch(
             "pico.cli.OllamaModelClient",
@@ -659,6 +835,43 @@ def test_build_agent_uses_openai_provider_and_model_override(tmp_path):
     assert mock_openai.call_args.kwargs["model"] == "override-model"
     assert mock_openai.call_args.kwargs["base_url"] == "https://www.right.codes/codex/v1"
     assert mock_openai.call_args.kwargs["api_key"] == "sk-test"
+    assert agent.model_client is fake_client
+
+
+def test_build_agent_loads_project_env_for_openai_provider(tmp_path):
+    (tmp_path / "README.md").write_text("demo\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "PICO_OPENAI_API_BASE=https://project.example/v1",
+                "PICO_OPENAI_API_KEY=sk-project-openai",
+                "PICO_OPENAI_MODEL=project-openai-model",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "openai"])
+
+    with patch.dict(
+        os.environ,
+        {
+            "OPENAI_API_BASE": "https://legacy.example/v1",
+            "OPENAI_API_KEY": "sk-legacy-openai",
+            "OPENAI_MODEL": "legacy-openai-model",
+        },
+        clear=True,
+    ):
+        with patch(
+            "pico.cli.OllamaModelClient",
+            side_effect=AssertionError("ollama client should not be used"),
+        ), patch("pico.cli.OpenAICompatibleModelClient") as mock_openai:
+            fake_client = mock_openai.return_value
+            agent = mini_pkg.build_agent(args)
+
+    mock_openai.assert_called_once()
+    assert mock_openai.call_args.kwargs["model"] == "project-openai-model"
+    assert mock_openai.call_args.kwargs["base_url"] == "https://project.example/v1"
+    assert mock_openai.call_args.kwargs["api_key"] == "sk-project-openai"
     assert agent.model_client is fake_client
 
 
@@ -720,6 +933,46 @@ def test_build_agent_uses_anthropic_provider_and_openai_key_fallback(tmp_path):
     assert agent.model_client is fake_client
 
 
+def test_build_agent_prefers_pico_anthropic_namespace_over_legacy_env(tmp_path):
+    args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "anthropic"])
+
+    with patch.dict(
+        os.environ,
+        {
+            "PICO_ANTHROPIC_API_BASE": "https://pico-anthropic.example/v1",
+            "PICO_ANTHROPIC_API_KEY": "sk-pico-anthropic",
+            "PICO_ANTHROPIC_MODEL": "pico-anthropic-model",
+            "ANTHROPIC_API_BASE": "https://legacy-anthropic.example/v1",
+            "ANTHROPIC_API_KEY": "sk-legacy-anthropic",
+            "ANTHROPIC_MODEL": "legacy-anthropic-model",
+        },
+        clear=True,
+    ):
+        with patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
+            mini_pkg.build_agent(args)
+
+    assert mock_anthropic.call_args.kwargs["model"] == "pico-anthropic-model"
+    assert mock_anthropic.call_args.kwargs["base_url"] == "https://pico-anthropic.example/v1"
+    assert mock_anthropic.call_args.kwargs["api_key"] == "sk-pico-anthropic"
+
+
+def test_build_agent_uses_pico_right_codes_before_legacy_right_codes(tmp_path):
+    args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "anthropic"])
+
+    with patch.dict(
+        os.environ,
+        {
+            "PICO_RIGHT_CODES_API_KEY": "sk-pico-right",
+            "RIGHT_CODES_API_KEY": "sk-legacy-right",
+        },
+        clear=True,
+    ):
+        with patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
+            mini_pkg.build_agent(args)
+
+    assert mock_anthropic.call_args.kwargs["api_key"] == "sk-pico-right"
+
+
 def test_build_agent_uses_anthropic_default_model_when_env_is_missing(tmp_path):
     args = mini_pkg.build_arg_parser().parse_args(["--cwd", str(tmp_path), "--provider", "anthropic"])
 
@@ -728,6 +981,7 @@ def test_build_agent_uses_anthropic_default_model_when_env_is_missing(tmp_path):
         {},
         clear=False,
     ):
+        os.environ.pop("PICO_ANTHROPIC_MODEL", None)
         os.environ.pop("ANTHROPIC_MODEL", None)
         with patch("pico.cli.AnthropicCompatibleModelClient") as mock_anthropic:
             mini_pkg.build_agent(args)
@@ -744,7 +998,7 @@ def test_build_agent_uses_openai_provider_by_default(tmp_path):
             "OPENAI_API_BASE": "https://www.right.codes/codex/v1",
             "OPENAI_API_KEY": "sk-test",
         },
-        clear=False,
+        clear=True,
     ):
         with patch(
             "pico.cli.OllamaModelClient",
@@ -832,6 +1086,23 @@ def test_trace_and_report_redact_secret_env_values(tmp_path):
     assert tool_events
     assert "<redacted>" in tool_events[0]["args"]["command"]
     assert "<redacted>" in tool_events[0]["result"]
+
+
+def test_run_shell_output_is_sanitized_before_clip(tmp_path):
+    secret = "sk-before-clip-secret"
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret}, clear=True):
+        agent = build_agent(tmp_path, [], approval_policy="auto")
+        internal_path = str(agent.run_store.root / "run_abc" / "trace.jsonl")
+        stdout = ("x" * 3900) + internal_path + " " + secret
+
+        with patch("pico.tools.subprocess.run") as fake_run:
+            fake_run.return_value = type("Result", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
+            result = agent.run_tool("run_shell", {"command": "python --version", "timeout": 20})
+
+    assert secret not in result
+    assert str(agent.run_store.root) not in result
+    assert "<redacted>" in result
+    assert "<pico-runs>" in result
 
 
 def test_prompt_budget_metadata_records_budget_decisions(tmp_path):
@@ -1034,13 +1305,14 @@ def test_resume_invalidates_stale_file_summaries_and_marks_partial_stale(tmp_pat
 def test_run_shell_nonzero_with_workspace_change_is_recorded_as_partial_success(tmp_path):
     agent = build_agent(tmp_path, [])
 
-    result = agent.run_tool(
-        "run_shell",
-        {
-            "command": "printf 'changed\\n' > README.md && exit 1",
-            "timeout": 20,
-        },
-    )
+    with patch("builtins.input", return_value="y"):
+        result = agent.run_tool(
+            "run_shell",
+            {
+                "command": "printf 'changed\\n' > README.md && exit 1",
+                "timeout": 20,
+            },
+        )
 
     assert "exit_code: 1" in result
     assert agent._last_tool_result_metadata["tool_status"] == "partial_success"
@@ -1228,6 +1500,8 @@ def test_runtime_identity_persists_key_execution_metadata(tmp_path):
     assert runtime_identity["max_new_tokens"] == 1024
     assert runtime_identity["feature_flags"]["memory"] is True
     assert runtime_identity["feature_flags"]["relevant_memory"] is False
+    assert runtime_identity["sandbox_config"]["mode"] == "auto"
+    assert runtime_identity["sandbox_config"]["network"] == "ask"
     assert runtime_identity["shell_env_allowlist"] == list(agent.shell_env_allowlist)
 
 
@@ -1309,13 +1583,14 @@ def test_resume_records_runtime_identity_mismatch_fields_in_metadata_and_trace(t
 def test_partial_success_creates_process_note_for_exploration_history(tmp_path):
     agent = build_agent(tmp_path, [])
 
-    agent.run_tool(
-        "run_shell",
-        {
-            "command": "printf 'changed\\n' > README.md && exit 1",
-            "timeout": 20,
-        },
-    )
+    with patch("builtins.input", return_value="y"):
+        agent.run_tool(
+            "run_shell",
+            {
+                "command": "printf 'changed\\n' > README.md && exit 1",
+                "timeout": 20,
+            },
+        )
 
     process_notes = [
         note

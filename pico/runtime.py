@@ -16,8 +16,16 @@ from datetime import datetime
 from pathlib import Path
 
 from . import memory as memorylib
+from . import skills as skillslib
 from .context_manager import ContextManager
 from .run_store import RunStore
+from .sandbox import (
+    SANDBOX_ACTION_ASK,
+    SANDBOX_ACTION_DENY,
+    SandboxConfig,
+    evaluate_shell,
+    normalize_config,
+)
 from .task_state import TaskState
 from . import tools as toolkit
 from .workspace import IGNORED_PATH_NAMES, MAX_HISTORY, WorkspaceContext, clip, now
@@ -30,6 +38,7 @@ DEFAULT_FEATURE_FLAGS = {
     "relevant_memory": True,
     "context_reduction": True,
     "prompt_cache": True,
+    "skills": True,
 }
 CHECKPOINT_SCHEMA_VERSION = "phase1-v1"
 CHECKPOINT_NONE_STATUS = "no-checkpoint"
@@ -101,6 +110,10 @@ class Pico:
         shell_env_allowlist=None,
         secret_env_names=None,
         feature_flags=None,
+        skills_root=None,
+        skills_budget=skillslib.DEFAULT_SKILLS_BUDGET,
+        sticky_release_miss_rounds=skillslib.DEFAULT_STICKY_RELEASE_MISS_ROUNDS,
+        sandbox_config=None,
     ):
         self.model_client = model_client
         self.workspace = workspace
@@ -117,6 +130,10 @@ class Pico:
         self.feature_flags = dict(DEFAULT_FEATURE_FLAGS)
         if feature_flags:
             self.feature_flags.update({str(key): bool(value) for key, value in feature_flags.items()})
+        self.sandbox_config = normalize_config(sandbox_config)
+        self.skills_root = Path(skills_root) if skills_root else (self.root / skillslib.DEFAULT_SKILLS_ROOT)
+        self.skills_budget = max(0, int(skills_budget))
+        self.sticky_release_miss_rounds = max(1, int(sticky_release_miss_rounds))
         self.run_store = run_store or RunStore(Path(workspace.repo_root) / ".pico" / "runs")
         self.session = session or {
             "id": datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6],
@@ -149,6 +166,41 @@ class Pico:
             "workspace_changed": False,
             "prefix_changed": False,
         }
+        self.active_skills = []
+        self.available_skills_block = ""
+        self.active_skills_block = ""
+        self._skills_library = []
+        self._skills_library_diag = {}
+        self._skills_turn_override = {}
+        self.last_skills_diagnostics = {
+            "skill_scan_count": 0,
+            "skill_proposed_count": 0,
+            "skill_load_count": 0,
+            "loaded_skill_names": [],
+            "loaded_skill_kinds": [],
+            "routing_reject_count": 0,
+            "routing_reject_reasons": {},
+            "descriptor_chars_total": 0,
+            "loaded_skill_body_chars": 0,
+            "injected_skill_chars": 0,
+            "multi_skill_load": False,
+            "sticky_kept_count": 0,
+            "sticky_released_count": 0,
+            "invalid_descriptor_count": 0,
+            "missing_skill_file_count": 0,
+            "permission_reject_count": 0,
+            "permission_reject_reasons": {},
+            "selection_schema_invalid": False,
+            "selection_parse_failed": False,
+            "skills_budget_chars": int(self.skills_budget),
+            "skills_index_chars": 0,
+            "skills_detail_chars": 0,
+            "skills_detail_budget_reject_count": 0,
+            "skills_section_position": "after_prefix",
+            "index_missing": False,
+            "index_invalid": False,
+        }
+        self.run_skills_diagnostics = dict(self.last_skills_diagnostics)
 
     @classmethod
     def from_session(cls, model_client, workspace, session_store, session_id, **kwargs):
@@ -163,6 +215,9 @@ class Pico:
     def _ensure_session_shape(self):
         self.session.setdefault("history", [])
         self.session.setdefault("memory", memorylib.default_memory_state())
+        self.session["skill_runtime"] = skillslib.normalize_skill_runtime_state(
+            self.session.get("skill_runtime")
+        )
         checkpoints = self.session.setdefault("checkpoints", {})
         if not isinstance(checkpoints, dict):
             checkpoints = {}
@@ -187,6 +242,7 @@ class Pico:
             "max_steps": int(self.max_steps),
             "max_new_tokens": int(self.max_new_tokens),
             "feature_flags": dict(self.feature_flags),
+            "sandbox_config": self.sandbox_config.to_dict(),
             "shell_env_allowlist": list(self.shell_env_allowlist),
             "workspace_fingerprint": getattr(getattr(self, "prefix_state", None), "workspace_fingerprint", self.workspace.fingerprint()),
             "tool_signature": self.tool_signature(),
@@ -238,6 +294,7 @@ class Pico:
                     "max_steps",
                     "max_new_tokens",
                     "feature_flags",
+                    "sandbox_config",
                     "shell_env_allowlist",
                     "workspace_fingerprint",
                     "tool_signature",
@@ -345,9 +402,11 @@ class Pico:
 
             Rules:
             - Use tools instead of guessing about the workspace.
-            - Return exactly one <tool>...</tool> or one <final>...</final>.
+            - Return exactly one <skills>...</skills>, one <tool>...</tool>, or one <final>...</final>.
             - Tool calls must look like:
               <tool>{{"name":"tool_name","args":{{...}}}}</tool>
+            - Skill selection must look like:
+              <skills>{{"load_skills":["skill_name"],"reason":"why this skill is needed now"}}</skills>
             - For write_file and patch_file with multi-line text, prefer XML style:
               <tool name="write_file" path="file.py"><content>...</content></tool>
             - Final answers must look like:
@@ -365,6 +424,7 @@ class Pico:
             {tool_text}
 
             Valid response examples:
+            <skills>{{"load_skills":["python_test_debug"],"reason":"The task is a failing pytest workflow and I need the debugging runbook before using tools."}}</skills>
             {examples}
 
             {self.workspace.text()}
@@ -405,8 +465,11 @@ class Pico:
         }
         return dict(self._last_prefix_refresh)
 
-    def memory_text(self):
+    def memory_text_core(self):
         return self.memory.render_memory_text()
+
+    def memory_text(self):
+        return self.memory_text_core()
 
     def history_text(self):
         history = self.session["history"]
@@ -444,6 +507,154 @@ class Pico:
     def record(self, item):
         self.session["history"].append(item)
         self.session_path = self.session_store.save(self.session)
+
+    def grade_history_item(self, role, content="", tool_name="", tool_metadata=None):
+        metadata = dict(tool_metadata or {})
+        text = str(content or "").strip()
+        if role == "tool":
+            status = str(metadata.get("tool_status", "")).strip()
+            security = str(metadata.get("security_event_type", "")).strip()
+            if status in {"error", "rejected", "partial_success"} or security in {"approval_denied", "read_only_block", "path_escape"}:
+                return "critical", "tool_error"
+            if bool(metadata.get("workspace_changed", False)):
+                return "critical", "workspace_changed"
+            return "normal", "regular_history"
+        if role == "assistant":
+            low = text.lower()
+            if "runtime notice" in low or "stopped after" in low:
+                return "important", "checkpoint_state"
+            if not text:
+                return "noise", "duplicate_noise"
+            return "normal", "regular_history"
+        if role == "user":
+            return "important", "current_request"
+        if not text:
+            return "noise", "duplicate_noise"
+        return "normal", "regular_history"
+
+    def compact_tool_result(self, name, args, result, metadata):
+        result_text = str(result or "")
+        status = str((metadata or {}).get("tool_status", "ok") or "ok")
+        code = str((metadata or {}).get("tool_error_code", "")).strip()
+        security = str((metadata or {}).get("security_event_type", "")).strip()
+        pass_fail = "pass" if status == "ok" else "fail"
+        bits = [f"{name} {pass_fail}"]
+        if code:
+            bits.append(f"code={code}")
+        if security:
+            bits.append(f"security={security}")
+        if status == "partial_success":
+            bits.append("partial_success")
+        summary = " | ".join(bits)
+        return {
+            "compact_content": summary,
+            "is_compacted": False,
+            "raw_chars": len(result_text),
+            "compact_chars": len(summary),
+        }
+
+    def update_task_compact_memory(self):
+        checkpoint = self.current_checkpoint() or {}
+        memory_state = self.memory.to_dict()
+        architecture_decisions = []
+        for note in memory_state.get("episodic_notes", []):
+            tags = {str(tag).strip().lower() for tag in note.get("tags", [])}
+            source = str(note.get("source", "")).strip().lower()
+            if source.startswith("task_compact"):
+                continue
+            if "decision" in tags or "key-decisions" in tags or source == "key-decisions":
+                architecture_decisions.append(str(note.get("text", "")).strip())
+        architecture_decisions = [line for line in architecture_decisions if line]
+        architecture_decisions = architecture_decisions[-3:]
+
+        recent_tool_items = [item for item in self.session.get("history", []) if item.get("role") == "tool"][-20:]
+        modified_files = []
+        seen_paths = set()
+        key_changes = []
+        verification = []
+        unresolved_todos = []
+        rollback_notes = []
+        for item in recent_tool_items:
+            for raw_path in item.get("affected_paths", []) or []:
+                path = str(raw_path).strip()
+                if not path or path in seen_paths:
+                    continue
+                seen_paths.add(path)
+                modified_files.append(path)
+            for summary in item.get("diff_summary", []) or []:
+                line = str(summary).strip()
+                if line and line not in key_changes:
+                    key_changes.append(line)
+            command = str(item.get("args", {}).get("command", "")).strip()
+            if item.get("name") == "run_shell" and command:
+                low = command.lower()
+                if "pytest" in low or " test" in low or low.startswith("test"):
+                    status = str(item.get("tool_status", "ok")).strip() or "ok"
+                    verification.append(f"{command} -> {'pass' if status == 'ok' else 'fail'}")
+            if str(item.get("grade", "normal")).strip() == "critical":
+                rollback_notes.append(
+                    f"{item.get('name', 'tool')}: {item.get('grade_reason', 'tool_error')}"
+                )
+
+        for history_item in reversed(self.session.get("history", [])):
+            if history_item.get("role") not in {"assistant", "user"}:
+                continue
+            text = str(history_item.get("content", "")).strip()
+            if not text:
+                continue
+            if re.search(r"(?i)\b(todo|to do)\b", text):
+                unresolved_todos.append(text)
+            if len(unresolved_todos) >= 3:
+                break
+
+        unfinished_tasks = []
+        next_step = str(checkpoint.get("next_step", "")).strip()
+        blocker = str(checkpoint.get("current_blocker", "")).strip()
+        if next_step and next_step != "-":
+            unfinished_tasks.append(next_step)
+        if blocker and blocker != "-":
+            unfinished_tasks.append(f"blocker: {blocker}")
+        unfinished_tasks.extend(unresolved_todos)
+        unfinished_tasks = unfinished_tasks[:4]
+
+        key_constraints = []
+        if self.read_only:
+            key_constraints.append("read_only workspace")
+        key_constraints.append(f"approval_policy={self.approval_policy}")
+        key_constraints = [item for item in key_constraints if item]
+
+        rollback_notes = rollback_notes[-3:]
+        checkpoint_id = str(checkpoint.get("checkpoint_id", "")).strip() or "none"
+        source = f"task_compact:{checkpoint_id}"
+
+        compact_text = "\n".join(
+            [
+                "Task compact:",
+                "Architecture decisions (verbatim):",
+                *([f"- {line}" for line in architecture_decisions] or ["- none"]),
+                "Modified files and key changes:",
+                *([f"- {line}" for line in modified_files] or ["- files: none"]),
+                *([f"- {line}" for line in key_changes[:4]] or ["- changes: none"]),
+                "Verification status (pass/fail):",
+                *([f"- {line}" for line in verification[-3:]] or ["- unknown"]),
+                "Unfinished tasks:",
+                *([f"- {line}" for line in unfinished_tasks] or ["- none"]),
+                "Key constraints:",
+                *([f"- {line}" for line in key_constraints] or ["- none"]),
+                "Rollback notes:",
+                *([f"- {line}" for line in rollback_notes] or ["- none"]),
+                "Provenance:",
+                f"- checkpoint_id: {checkpoint_id}",
+                f"- scanned_tool_events: {len(recent_tool_items)}",
+            ]
+        )
+        self.memory.append_note(
+            compact_text,
+            tags=("task_compact", "decision", "constraint", "todo", "rollback"),
+            source=source,
+            kind="process",
+        )
+        self.session["memory"] = self.memory.to_dict()
 
     @staticmethod
     def looks_sensitive_env_name(name):
@@ -509,6 +720,21 @@ class Pico:
             return redacted
         return value
 
+    def sanitize_tool_output(self, text):
+        """Remove secrets/internal paths before any clipping reaches model context."""
+        text = self.redact_text(text)
+        replacements = {
+            str(self.run_store.root): "<pico-runs>",
+            str(self.root / ".pico" / "runs"): "<pico-runs>",
+        }
+        for raw, replacement in replacements.items():
+            if not raw:
+                continue
+            variants = {raw, raw.replace("\\", "/")}
+            for variant in variants:
+                text = text.replace(variant, replacement)
+        return text
+
     def shell_env(self):
         env = {
             name: os.environ[name]
@@ -518,7 +744,304 @@ class Pico:
         env["PWD"] = str(self.root)
         if "PATH" not in env and os.environ.get("PATH"):
             env["PATH"] = os.environ["PATH"]
+        if os.name == "nt":
+            system_root = (
+                os.environ.get("SystemRoot")
+                or os.environ.get("SYSTEMROOT")
+                or os.environ.get("WINDIR")
+                or r"C:\Windows"
+            )
+            if "SystemRoot" not in env:
+                env["SystemRoot"] = system_root
+            if "SYSTEMROOT" not in env:
+                env["SYSTEMROOT"] = system_root
+            if "WINDIR" not in env:
+                env["WINDIR"] = system_root
+            comspec = (
+                os.environ.get("ComSpec")
+                or os.environ.get("COMSPEC")
+                or str(Path(system_root) / "System32" / "cmd.exe")
+            )
+            if "ComSpec" not in env:
+                env["ComSpec"] = comspec
+            if "COMSPEC" not in env:
+                env["COMSPEC"] = comspec
+            if "PATHEXT" not in env and os.environ.get("PATHEXT"):
+                env["PATHEXT"] = os.environ["PATHEXT"]
         return env
+
+    def recent_tool_names(self, limit=12):
+        names = []
+        for item in reversed(self.session.get("history", [])):
+            if item.get("role") != "tool":
+                continue
+            name = str(item.get("name", "")).strip()
+            if not name:
+                continue
+            names.append(name.lower())
+            if len(names) >= int(limit):
+                break
+        return list(reversed(names))
+
+    def skills_diagnostics(self):
+        payload = dict(self.last_skills_diagnostics or {})
+        payload.setdefault("skill_scan_count", 0)
+        payload.setdefault("skill_proposed_count", 0)
+        payload.setdefault("skill_load_count", 0)
+        payload.setdefault("loaded_skill_names", [])
+        payload.setdefault("loaded_skill_kinds", [])
+        payload.setdefault("routing_reject_count", 0)
+        payload.setdefault("routing_reject_reasons", {})
+        payload.setdefault("descriptor_chars_total", 0)
+        payload.setdefault("loaded_skill_body_chars", 0)
+        payload.setdefault("injected_skill_chars", 0)
+        payload.setdefault("multi_skill_load", False)
+        payload.setdefault("sticky_kept_count", 0)
+        payload.setdefault("sticky_released_count", 0)
+        payload.setdefault("invalid_descriptor_count", 0)
+        payload.setdefault("missing_skill_file_count", 0)
+        payload.setdefault("permission_reject_count", 0)
+        payload.setdefault("permission_reject_reasons", {})
+        payload.setdefault("selection_schema_invalid", False)
+        payload.setdefault("selection_parse_failed", False)
+        payload.setdefault("skills_budget_chars", int(self.skills_budget))
+        payload.setdefault("skills_index_chars", 0)
+        payload.setdefault("skills_detail_chars", 0)
+        payload.setdefault("skills_detail_budget_reject_count", 0)
+        payload.setdefault("skills_section_position", "after_prefix")
+        payload.setdefault("index_missing", False)
+        payload.setdefault("index_invalid", False)
+        return payload
+
+    def _merge_skills_diagnostics(self, base, update):
+        merged = dict(base or {})
+        incoming = dict(update or {})
+        if not merged:
+            return dict(incoming)
+        if not incoming:
+            return dict(merged)
+
+        max_fields = {
+            "skill_scan_count",
+            "skill_proposed_count",
+            "skill_load_count",
+            "descriptor_chars_total",
+            "loaded_skill_body_chars",
+            "injected_skill_chars",
+            "skills_budget_chars",
+            "skills_index_chars",
+            "skills_detail_chars",
+        }
+        sum_fields = {
+            "routing_reject_count",
+            "sticky_kept_count",
+            "sticky_released_count",
+            "permission_reject_count",
+            "invalid_descriptor_count",
+            "missing_skill_file_count",
+        }
+        max_count_fields = {
+            "skills_detail_budget_reject_count",
+        }
+        bool_or_fields = {
+            "multi_skill_load",
+            "selection_schema_invalid",
+            "selection_parse_failed",
+            "index_missing",
+            "index_invalid",
+        }
+        list_union_fields = {
+            "active_skill_names",
+            "loaded_skill_names",
+            "loaded_skill_kinds",
+        }
+        dict_sum_fields = {
+            "routing_reject_reasons",
+            "permission_reject_reasons",
+        }
+
+        for field in max_fields:
+            merged[field] = max(int(merged.get(field, 0) or 0), int(incoming.get(field, 0) or 0))
+        for field in sum_fields:
+            merged[field] = int(merged.get(field, 0) or 0) + int(incoming.get(field, 0) or 0)
+        for field in max_count_fields:
+            merged[field] = max(int(merged.get(field, 0) or 0), int(incoming.get(field, 0) or 0))
+        for field in bool_or_fields:
+            merged[field] = bool(merged.get(field, False) or incoming.get(field, False))
+        for field in list_union_fields:
+            values = []
+            for item in list(merged.get(field, []) or []) + list(incoming.get(field, []) or []):
+                text = str(item).strip()
+                if text and text not in values:
+                    values.append(text)
+            merged[field] = values
+        for field in dict_sum_fields:
+            bucket = {}
+            for source in (merged.get(field, {}) or {}, incoming.get(field, {}) or {}):
+                for key, value in dict(source).items():
+                    name = str(key).strip()
+                    if not name:
+                        continue
+                    bucket[name] = int(bucket.get(name, 0)) + int(value or 0)
+            merged[field] = bucket
+        if incoming.get("skills_section_position"):
+            merged["skills_section_position"] = incoming.get("skills_section_position")
+        return merged
+
+    def _accumulate_run_skills_diagnostics(self, update):
+        self.run_skills_diagnostics = self._merge_skills_diagnostics(self.run_skills_diagnostics, update)
+        return dict(self.run_skills_diagnostics)
+
+    def skills_section_payload(self):
+        return {
+            "available_block": str(self.available_skills_block or ""),
+            "active_block": str(self.active_skills_block or ""),
+            "names": [str(item.get("name", "")) for item in self.active_skills if str(item.get("name", ""))],
+            "budget_chars": int(self.skills_budget),
+        }
+
+    def skills_section_text(self):
+        blocks = [str(self.available_skills_block or "").strip()]
+        active = str(self.active_skills_block or "").strip()
+        if active:
+            blocks.append(active)
+        return "\n\n".join(block for block in blocks if block).strip()
+
+    def _set_skills_state(self, *, library, library_diag, active_skills, route_diag):
+        self._skills_library = list(library or [])
+        self._skills_library_diag = dict(library_diag or {})
+        self.active_skills = list(active_skills or [])
+        self.available_skills_block = skillslib.render_available_skills_index(self._skills_library)
+        self.active_skills_block = skillslib.render_active_skills_block(self.active_skills)
+        self.last_skills_diagnostics = {
+            "skill_scan_count": int(route_diag.get("skill_scan_count", 0)),
+            "skill_proposed_count": int(route_diag.get("skill_proposed_count", 0)),
+            "skill_load_count": int(route_diag.get("skill_load_count", 0)),
+            "loaded_skill_names": list(route_diag.get("loaded_skill_names", [])),
+            "loaded_skill_kinds": list(route_diag.get("loaded_skill_kinds", [])),
+            "routing_reject_count": int(route_diag.get("routing_reject_count", 0)),
+            "routing_reject_reasons": dict(route_diag.get("routing_reject_reasons", {}) or {}),
+            "descriptor_chars_total": int(library_diag.get("descriptor_chars_total", 0)),
+            "loaded_skill_body_chars": int(route_diag.get("loaded_skill_body_chars", 0)),
+            "injected_skill_chars": int(len(self.active_skills_block)),
+            "multi_skill_load": bool(route_diag.get("multi_skill_load", False)),
+            "sticky_kept_count": int(route_diag.get("sticky_kept_count", 0)),
+            "sticky_released_count": int(route_diag.get("sticky_released_count", 0)),
+            "invalid_descriptor_count": int(library_diag.get("invalid_descriptor_count", 0)),
+            "missing_skill_file_count": int(library_diag.get("missing_skill_file_count", 0)),
+            "permission_reject_count": int(route_diag.get("permission_reject_count", 0)),
+            "permission_reject_reasons": dict(route_diag.get("permission_reject_reasons", {}) or {}),
+            "selection_schema_invalid": bool(route_diag.get("selection_schema_invalid", False)),
+            "selection_parse_failed": bool(route_diag.get("selection_parse_failed", False)),
+            "skills_budget_chars": int(self.skills_budget),
+            "skills_index_chars": int(len(self.available_skills_block)),
+            "skills_detail_chars": int(len(self.active_skills_block)),
+            "skills_detail_budget_reject_count": int(route_diag.get("skills_detail_budget_reject_count", 0)),
+            "skills_section_position": "after_prefix",
+            "index_missing": bool(library_diag.get("index_missing", False)),
+            "index_invalid": bool(library_diag.get("index_invalid", False)),
+        }
+        self._accumulate_run_skills_diagnostics(self.last_skills_diagnostics)
+
+    def _prepare_skills_for_turn(self, user_message):
+        if not self.feature_enabled("skills"):
+            self.active_skills = []
+            self.available_skills_block = "Available skills:\n- disabled"
+            self.active_skills_block = ""
+            self.last_skills_diagnostics = self.skills_diagnostics()
+            self.last_skills_diagnostics.update(
+                {
+                    "skill_scan_count": 0,
+                    "skill_proposed_count": 0,
+                    "skill_load_count": 0,
+                    "loaded_skill_names": [],
+                    "loaded_skill_kinds": [],
+                    "routing_reject_count": 0,
+                    "routing_reject_reasons": {},
+                    "descriptor_chars_total": 0,
+                    "loaded_skill_body_chars": 0,
+                    "injected_skill_chars": 0,
+                    "multi_skill_load": False,
+                    "sticky_kept_count": 0,
+                    "sticky_released_count": 0,
+                    "permission_reject_count": 0,
+                    "permission_reject_reasons": {},
+                    "selection_schema_invalid": False,
+                    "selection_parse_failed": False,
+                    "skills_budget_chars": int(self.skills_budget),
+                    "skills_index_chars": len(self.available_skills_block),
+                    "skills_detail_chars": 0,
+                    "skills_detail_budget_reject_count": 0,
+                    "skills_section_position": "after_prefix",
+                }
+            )
+            self._accumulate_run_skills_diagnostics(self.last_skills_diagnostics)
+            self.session["skill_runtime"] = skillslib.normalize_skill_runtime_state(self.session.get("skill_runtime"))
+            return
+
+        library, library_diag = skillslib.load_skill_library(self.skills_root)
+        task_summary = str(self.memory.to_dict().get("working", {}).get("task_summary", "")).strip()
+        proposed_names = []
+        override_user_message = ""
+        if isinstance(self._skills_turn_override, dict):
+            proposed_names = list(self._skills_turn_override.get("proposed_names", []) or [])
+            override_user_message = str(self._skills_turn_override.get("user_message", "")).strip()
+        route_result = skillslib.resolve_skills(
+            library=library,
+            user_message=user_message,
+            task_summary=task_summary,
+            previous_runtime=self.session.get("skill_runtime", {}),
+            recent_tool_names=self.recent_tool_names(),
+            proposed_names=proposed_names,
+            read_only=self.read_only,
+            skills_budget=self.skills_budget,
+            sticky_release_miss_rounds=self.sticky_release_miss_rounds,
+        )
+        self.session["skill_runtime"] = skillslib.normalize_skill_runtime_state(route_result.get("skill_runtime", {}))
+        self._set_skills_state(
+            library=library,
+            library_diag=library_diag,
+            active_skills=route_result.get("loaded_skills", []),
+            route_diag=dict(route_result.get("diagnostics", {}) or {}),
+        )
+        if override_user_message and override_user_message == str(user_message).strip():
+            self._skills_turn_override = {}
+
+    def apply_skill_selection(self, payload, user_message):
+        parsed, error = skillslib.parse_skill_selection(payload)
+        if error:
+            self.last_skills_diagnostics = self.skills_diagnostics()
+            self.last_skills_diagnostics["selection_schema_invalid"] = True
+            self._accumulate_run_skills_diagnostics(self.last_skills_diagnostics)
+            return False
+        library = list(self._skills_library or [])
+        library_diag = dict(self._skills_library_diag or {})
+        if not library and self.feature_enabled("skills"):
+            library, library_diag = skillslib.load_skill_library(self.skills_root)
+        task_summary = str(self.memory.to_dict().get("working", {}).get("task_summary", "")).strip()
+        route_result = skillslib.resolve_skills(
+            library=library,
+            user_message=user_message,
+            task_summary=task_summary,
+            previous_runtime=self.session.get("skill_runtime", {}),
+            recent_tool_names=self.recent_tool_names(),
+            proposed_names=parsed.get("load_skills", []),
+            read_only=self.read_only,
+            skills_budget=self.skills_budget,
+            sticky_release_miss_rounds=self.sticky_release_miss_rounds,
+        )
+        self.session["skill_runtime"] = skillslib.normalize_skill_runtime_state(route_result.get("skill_runtime", {}))
+        self._set_skills_state(
+            library=library,
+            library_diag=library_diag,
+            active_skills=route_result.get("loaded_skills", []),
+            route_diag=dict(route_result.get("diagnostics", {}) or {}),
+        )
+        self._skills_turn_override = {
+            "user_message": str(user_message).strip(),
+            "proposed_names": list(parsed.get("load_skills", [])),
+        }
+        return True
 
     def prompt_metadata(self, user_message, prompt):
         _, metadata = self._build_prompt_and_metadata(user_message)
@@ -527,12 +1050,14 @@ class Pico:
     def _build_prompt_and_metadata(self, user_message):
         refresh = self.refresh_prefix()
         self.resume_state = self.evaluate_resume_state()
+        self._prepare_skills_for_turn(user_message)
         prompt, metadata = self.context_manager.build(user_message)
         # 这里把“这轮 prompt 是怎么拼出来的”连同缓存相关状态一起记下来，
         # 后面 trace/report 才能解释清楚：为什么这一轮 prefix 变了、缓存有没有命中。
         metadata.update(
             {
                 "prefix_chars": len(self.prefix),
+                "skills_chars": len(self.skills_section_text()),
                 "workspace_chars": len(self.workspace.text()),
                 "memory_chars": len(self.memory_text()),
                 "history_chars": len(self.history_text()),
@@ -553,6 +1078,13 @@ class Pico:
                 "runtime_identity_mismatch_fields": list(self.resume_state.get("runtime_identity_mismatch_fields", [])),
             }
         )
+        metadata_skills = dict(metadata.get("skills_diagnostics", {}) or {})
+        merged_skills = self.skills_diagnostics()
+        merged_skills.update(metadata_skills)
+        merged_skills["injected_skill_chars"] = int(metadata_skills.get("injected_skill_chars", merged_skills.get("injected_skill_chars", 0)))
+        metadata["skills_diagnostics"] = merged_skills
+        self.last_skills_diagnostics = dict(merged_skills)
+        self._accumulate_run_skills_diagnostics(self.last_skills_diagnostics)
         metadata.update(self.detected_secret_env_summary())
         return prompt, metadata
 
@@ -775,7 +1307,18 @@ class Pico:
         """
         run_started_at = time.monotonic()
         self.memory.set_task_summary(user_message)
-        self.record({"role": "user", "content": user_message, "created_at": now()})
+        self.run_skills_diagnostics = self.skills_diagnostics()
+        user_grade, user_grade_reason = self.grade_history_item("user", content=user_message)
+        self.record(
+            {
+                "role": "user",
+                "content": user_message,
+                "created_at": now(),
+                "grade": user_grade,
+                "grade_reason": user_grade_reason,
+            }
+        )
+        self.update_task_compact_memory()
 
         task_state = TaskState.create(run_id=self.new_run_id(), task_id=self.new_task_id(), user_request=user_message)
         task_state.resume_status = self.resume_state.get("status", CHECKPOINT_NONE_STATUS)
@@ -901,6 +1444,13 @@ class Pico:
                 task_state.record_tool(name)
                 tool_started_at = time.monotonic()
                 result = self.run_tool(name, args)
+                compact_fields = self.compact_tool_result(name, args, result, self._last_tool_result_metadata)
+                tool_grade, tool_grade_reason = self.grade_history_item(
+                    "tool",
+                    content=result,
+                    tool_name=name,
+                    tool_metadata=self._last_tool_result_metadata,
+                )
                 self.record(
                     {
                         "role": "tool",
@@ -908,8 +1458,13 @@ class Pico:
                         "args": args,
                         "content": result,
                         "created_at": now(),
+                        "grade": tool_grade,
+                        "grade_reason": tool_grade_reason,
+                        **dict(self._last_tool_result_metadata or {}),
+                        **compact_fields,
                     }
                 )
+                self.update_task_compact_memory()
                 self.run_store.write_task_state(task_state)
                 self.emit_trace(
                     task_state,
@@ -934,13 +1489,71 @@ class Pico:
                 )
                 continue
 
+            if kind == "skills":
+                selected_names = []
+                if isinstance(payload, dict):
+                    selected_names = [
+                        str(name).strip()
+                        for name in list(payload.get("load_skills", []) or [])
+                        if str(name).strip()
+                    ]
+                if selected_names == [str(item.get("name", "")).strip() for item in self.active_skills]:
+                    kind = "retry"
+                    payload = self.retry_notice("requested skills are already loaded")
+                else:
+                    self.apply_skill_selection(payload, user_message)
+                    self.run_store.write_task_state(task_state)
+                    self.emit_trace(
+                        task_state,
+                        "skills_selected",
+                        {
+                            "requested": selected_names,
+                            "loaded": list(self.last_skills_diagnostics.get("loaded_skill_names", [])),
+                            "routing_reject_reasons": dict(self.last_skills_diagnostics.get("routing_reject_reasons", {}) or {}),
+                            "permission_reject_reasons": dict(self.last_skills_diagnostics.get("permission_reject_reasons", {}) or {}),
+                            "skills_detail_budget_reject_count": int(self.last_skills_diagnostics.get("skills_detail_budget_reject_count", 0)),
+                        },
+                    )
+                    continue
+
+            if kind == "skills_invalid":
+                self.last_skills_diagnostics = self.skills_diagnostics()
+                reason = str((payload or {}).get("reason", "")).strip()
+                if reason == "selection_parse_failed":
+                    self.last_skills_diagnostics["selection_parse_failed"] = True
+                    payload = self.retry_notice("model returned malformed skills JSON")
+                else:
+                    self.last_skills_diagnostics["selection_schema_invalid"] = True
+                    payload = self.retry_notice("skills payload must include load_skills and reason")
+                self._accumulate_run_skills_diagnostics(self.last_skills_diagnostics)
+                kind = "retry"
+
             if kind == "retry":
-                self.record({"role": "assistant", "content": payload, "created_at": now()})
+                retry_grade, retry_grade_reason = self.grade_history_item("assistant", content=payload)
+                self.record(
+                    {
+                        "role": "assistant",
+                        "content": payload,
+                        "created_at": now(),
+                        "grade": retry_grade,
+                        "grade_reason": retry_grade_reason,
+                    }
+                )
                 self.run_store.write_task_state(task_state)
                 continue
 
             final = (payload or raw).strip()
-            self.record({"role": "assistant", "content": final, "created_at": now()})
+            final_grade, final_grade_reason = self.grade_history_item("assistant", content=final)
+            self.record(
+                {
+                    "role": "assistant",
+                    "content": final,
+                    "created_at": now(),
+                    "grade": final_grade,
+                    "grade_reason": final_grade_reason,
+                }
+            )
+            self.update_task_compact_memory()
             task_state.finish_success(final)
             self.promote_durable_memory(user_message, final)
             checkpoint = self.create_checkpoint(task_state, user_message, trigger="run_finished")
@@ -972,7 +1585,17 @@ class Pico:
         else:
             final = "Stopped after reaching the step limit without a final answer."
             task_state.stop_step_limit(final)
-        self.record({"role": "assistant", "content": final, "created_at": now()})
+        stop_grade, stop_grade_reason = self.grade_history_item("assistant", content=final)
+        self.record(
+            {
+                "role": "assistant",
+                "content": final,
+                "created_at": now(),
+                "grade": stop_grade,
+                "grade_reason": stop_grade_reason,
+            }
+        )
+        self.update_task_compact_memory()
         self.promote_durable_memory(user_message, final)
         self.run_store.write_task_state(task_state)
         checkpoint = self.create_checkpoint(task_state, user_message, trigger=task_state.stop_reason or "run_stopped")
@@ -1063,7 +1686,40 @@ class Pico:
                 "diff_summary": [],
             }
             return f"error: repeated identical tool call for {name}; choose a different tool or return a final answer"
-        if tool["risky"] and not self.approve(name, args):
+        sandbox_decision = None
+        sandbox_metadata = {}
+        approval_reasons = []
+        if name == "run_shell":
+            sandbox_decision = evaluate_shell(
+                str(args.get("command", "")),
+                read_only=self.read_only,
+                config=self.sandbox_config,
+                repo_root=self.root,
+            )
+            sandbox_metadata = sandbox_decision.to_metadata()
+            approval_reasons.extend(sandbox_metadata.get("sandbox_reasons", []))
+            if sandbox_decision.action == SANDBOX_ACTION_DENY:
+                self._last_tool_result_metadata = {
+                    "tool_status": "rejected",
+                    "tool_error_code": "sandbox_denied",
+                    "security_event_type": "read_only_block" if self.read_only else "sandbox_denied",
+                    "risk_level": "high",
+                    "read_only": False,
+                    "affected_paths": [],
+                    "workspace_changed": False,
+                    "diff_summary": [],
+                    **sandbox_metadata,
+                }
+                return f"error: sandbox denied run_shell: {', '.join(sandbox_metadata.get('sandbox_reasons', []))}"
+        force_prompt = bool(sandbox_decision and sandbox_decision.action == SANDBOX_ACTION_ASK)
+        enforce_read_only = not (name == "run_shell")
+        if tool["risky"] and not self.approve(
+            name,
+            args,
+            reasons=approval_reasons,
+            force_prompt=force_prompt,
+            enforce_read_only=enforce_read_only,
+        ):
             self._last_tool_result_metadata = {
                 "tool_status": "rejected",
                 "tool_error_code": "approval_denied",
@@ -1073,12 +1729,14 @@ class Pico:
                 "affected_paths": [],
                 "workspace_changed": False,
                 "diff_summary": [],
+                **sandbox_metadata,
             }
             return f"error: approval denied for {name}"
         before_snapshot = self.capture_workspace_snapshot() if tool["risky"] else {}
         after_snapshot = before_snapshot
         try:
-            result = clip(tool["run"](args))
+            raw_result = tool["run"](args)
+            result = clip(self.sanitize_tool_output(raw_result))
             after_snapshot = self.capture_workspace_snapshot() if tool["risky"] else before_snapshot
             affected_paths, diff_summary = self.diff_workspace_snapshots(before_snapshot, after_snapshot)
             workspace_changed = bool(affected_paths)
@@ -1104,6 +1762,7 @@ class Pico:
                 "workspace_changed": workspace_changed,
                 "workspace_fingerprint": self.workspace.fingerprint(),
                 "diff_summary": diff_summary,
+                **sandbox_metadata,
             }
             self.record_process_note_for_tool(name, self._last_tool_result_metadata)
             return result
@@ -1122,9 +1781,10 @@ class Pico:
                 "workspace_changed": workspace_changed,
                 "workspace_fingerprint": self.workspace.fingerprint(),
                 "diff_summary": diff_summary,
+                **sandbox_metadata,
             }
             self.record_process_note_for_tool(name, self._last_tool_result_metadata)
-            return f"error: tool {name} failed: {exc}"
+            return self.sanitize_tool_output(f"error: tool {name} failed: {exc}")
 
     def repeated_tool_call(self, name, args):
         # agent 很常见的一种坏循环，是在没有新信息的情况下反复发起同一调用。
@@ -1144,6 +1804,11 @@ class Pico:
         return "run_" + datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
 
     def build_report(self, task_state):
+        prompt_metadata = dict(self.last_prompt_metadata or {})
+        prompt_metadata["skills_diagnostics"] = self._merge_skills_diagnostics(
+            dict(prompt_metadata.get("skills_diagnostics", {}) or {}),
+            dict(self.run_skills_diagnostics or {}),
+        )
         # report 是一次运行的最终摘要；
         # 和 trace 的区别在于，trace 关注过程，report 关注结果与关键指标。
         return {
@@ -1157,11 +1822,12 @@ class Pico:
             "checkpoint_id": task_state.checkpoint_id,
             "resume_status": task_state.resume_status,
             "task_state": task_state.to_dict(),
-            "prompt_metadata": self.last_prompt_metadata,
+            "prompt_metadata": prompt_metadata,
             "durable_promotions": list(self.last_durable_promotions),
             "durable_rejections": list(self.last_durable_rejections),
             "durable_superseded": list(self.last_durable_superseded),
             "redacted_env": self.detected_secret_env_summary(),
+            "sandbox": self.sandbox_config.to_dict(),
         }
 
     def tool_example(self, name):
@@ -1195,15 +1861,22 @@ class Pico:
     def tool_delegate(self, args):
         return toolkit.tool_delegate(self, args)
 
-    def approve(self, name, args):
-        if self.read_only:
+    def approve(self, name, args, reasons=None, force_prompt=False, enforce_read_only=True):
+        if enforce_read_only and self.read_only:
             return False
         if self.approval_policy == "auto":
-            return True
+            if force_prompt:
+                pass
+            else:
+                return True
         if self.approval_policy == "never":
             return False
+        reason_text = ""
+        clean_reasons = [str(reason) for reason in (reasons or []) if str(reason)]
+        if clean_reasons:
+            reason_text = " reasons=" + ",".join(dict.fromkeys(clean_reasons))
         try:
-            answer = input(f"approve {name} {json.dumps(args, ensure_ascii=True)}? [y/N] ")
+            answer = input(f"approve {name}{reason_text} {json.dumps(args, ensure_ascii=True)}? [y/N] ")
         except EOFError:
             return False
         return answer.strip().lower() in {"y", "yes"}
@@ -1229,6 +1902,18 @@ class Pico:
         # 这里支持两种工具格式：
         # 1. <tool>...</tool> 里包 JSON，适合简短调用
         # 2. XML 风格属性/子标签，适合写文件这类多行内容
+        if "<skills>" in raw and (
+            ("<tool>" not in raw or raw.find("<skills>") < raw.find("<tool>"))
+            and ("<final>" not in raw or raw.find("<skills>") < raw.find("<final>"))
+        ):
+            body = Pico.extract(raw, "skills")
+            try:
+                payload = json.loads(body)
+            except Exception:
+                return "skills_invalid", {"reason": "selection_parse_failed"}
+            if not isinstance(payload, dict):
+                return "skills_invalid", {"reason": "selection_schema_invalid"}
+            return "skills", payload
         if "<tool>" in raw and ("<final>" not in raw or raw.find("<tool>") < raw.find("<final>")):
             body = Pico.extract(raw, "tool")
             try:
@@ -1268,7 +1953,7 @@ class Pico:
         else:
             prefix += ": model returned malformed tool output"
         return (
-            f"{prefix}. Reply with a valid <tool> call or a non-empty <final> answer. "
+            f"{prefix}. Reply with a valid <skills> selection, <tool> call, or a non-empty <final> answer. "
             'For multi-line files, prefer <tool name="write_file" path="file.py"><content>...</content></tool>.'
         )
 
@@ -1332,6 +2017,11 @@ class Pico:
         self.session["history"] = []
         self.session["memory"].clear()
         self.session["memory"].update(memorylib.default_memory_state())
+        self.session["skill_runtime"] = skillslib.default_skill_runtime_state()
+        self.active_skills = []
+        self.available_skills_block = ""
+        self.active_skills_block = ""
+        self.last_skills_diagnostics = self.skills_diagnostics()
         self.memory = memorylib.LayeredMemory(self.session["memory"], workspace_root=self.root)
         self.session_store.save(self.session)
 
